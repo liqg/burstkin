@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 import os
 import gzip
 import numpy as np
@@ -6,6 +7,9 @@ import scanpy as sc
 import pandas as pd
 import h5py
 from anndata import AnnData
+from scipy.sparse import spmatrix
+from typing import Optional, Sequence, Union
+
 
 # -------------------- 数据读取 --------------------
 def read_cellranger_h5(file_path):
@@ -84,11 +88,8 @@ def preprocess_data(adata, n_neighbors=200, n_pca=50, n_top_genes=2000):
     """单细胞数据预处理：返回数据、KNN邻居索引、距离矩阵及library size"""
     adata.var_names_make_unique()
 
-    sc.pp.filter_cells(adata, min_genes=200)
-    sc.pp.filter_genes(adata, min_cells=20)
-    
     # 计算原始library size（标准化前）
-    adata.obs['library_size'] = adata.X.sum(axis=1).A1
+    adata.obs['library_size'] = np.asarray(adata.X.sum(axis=1)).flatten()
 
     # Saving count data
     adata.layers["counts"] = adata.X.copy()
@@ -104,7 +105,7 @@ def preprocess_data(adata, n_neighbors=200, n_pca=50, n_top_genes=2000):
     # PCA降维
     sc.tl.pca(adata, n_comps=n_pca, svd_solver='arpack')
     
-    # KNN网络构建
+    # KNN网络构建 for kinetics analysis
     sc.pp.neighbors(adata,use_rep='X_pca',n_neighbors=n_neighbors+1,metric='euclidean')
     a = (adata.obsp["distances"] != 0).toarray()
     indices = np.array([np.where(row)[0] for row in a])

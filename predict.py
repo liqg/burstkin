@@ -1,104 +1,83 @@
+# -*- coding: utf-8 -*-
 import numpy as np
 import torch
+import torch.nn as nn
+from concurrent.futures import ThreadPoolExecutor
 from joblib import Parallel, delayed
-from .utils import get_device
 from .features import extract_graph_features_numba
 from .data import save_results
-from .models import sckModel
 
-# -------------------- 单基因预测 --------------------
-def compute_gene_parameters(adata, gene_idx, model:torch.nn.Module, model_name="BP2", sigma=1.0, batch_size=2048, device=None):
-    """计算指定基因在所有细胞中的模型参数（bfreq,bsize）"""
-    device = device if device is not None else get_device()
+# -------------------- 2. CPU 核心预测引擎 (多进程并行) --------------------
+def _predict_single_gene_cpu(adata, gene_idx, model, model_name, sigma, batch_size):
+    """针对 CPU 优化的单基因计算：常规分批循环"""
+    n_cells = adata.n_obs
+    bfreq_all = np.zeros(n_cells, dtype=np.float32)
+    bsize_all = np.zeros(n_cells, dtype=np.float32)
+    
     neighbor_indices = adata.uns['neighbor_indices']
     neighbor_distances = adata.uns['neighbor_distances']
-    # 显式将模型移动到目标设备，确保与输入张量一致
-    model = model.to(device)
-    model.eval()
-    n_cells = adata.n_obs
-    gene_indices = [gene_idx]  # 单基因处理
-    
-    # 初始化存储数组
-    bfreq_all = np.zeros(n_cells)
-    bsize_all = np.zeros(n_cells)
-    
-    # 分批处理
+
     for start in range(0, n_cells, batch_size):
         end = min(start + batch_size, n_cells)
-        batch_cells = np.arange(start, end)  # 当前批次的细胞索引
+        batch_cells = np.arange(start, end)
         
-        # 提取特征
         features, mean_log1p = extract_graph_features_numba(
             adata, neighbor_indices, neighbor_distances,
-            gene_indices=gene_indices, 
-            cell_indices=batch_cells,
-            sigma=sigma
+            gene_indices=[gene_idx], cell_indices=batch_cells, sigma=sigma
         )
-        features = torch.FloatTensor(features).to(device)
-        mean_log1p = torch.FloatTensor(mean_log1p).to(device)
         
-        # 获取 library_size
-        library_size = torch.FloatTensor(
-            adata.obs['library_size'].iloc[batch_cells].values
-        ).to(device)
-        
-        # 模型预测
+        feat_t = torch.FloatTensor(features)
         with torch.no_grad():
-            x1, x2, x3 = model(features)
-            if model_name == "BP2":
-                ksyn = torch.expm1(mean_log1p) * (x1+x2)/x1
-                bfreq = x1
-                bsize = ksyn/x2
-            elif model_name == "BP3":
-                bfreq = x1
-                bsize = x3/x2
-            elif model_name == "NB2" or model_name == "NB3":
-                bfreq = x1
-                bsize = x2
-            else:
-                raise ValueError(f"Unsupported model_name: {model_name}")
+            outputs = model(feat_t)
+            x1, x2 = outputs[0].numpy(), outputs[1].numpy()
             
-        # 存储结果
-        bfreq = bfreq.cpu().numpy()
-        bsize = bsize.cpu().numpy()
+            if model_name == "BP2":
+                ksyn = np.expm1(mean_log1p) * (x1 + x2) / x1
+                bfreq, bsize = x1, ksyn / x2
+            elif model_name == "BP3":
+                bfreq, bsize = x1, outputs[2].numpy() / x2
+            else:
+                bfreq, bsize = x1, x2
+                
         bfreq_all[start:end] = bfreq
         bsize_all[start:end] = bsize
-    
-    if device == 'cuda': torch.cuda.empty_cache()
-
+        
     return bfreq_all, bsize_all
 
-# -------------------- 全基因预测 --------------------
-def predict(adata, model:sckModel, all_genes=None, n_jobs=200, verbose=10, device="cpu", backend=None):
-    device = device if device is not None else get_device()
-    # GPU 与多进程不友好：切到线程或单线程
-    if device == 'cuda':
-        backend = 'threading' if backend is None else backend
-        n_jobs = 1 if backend == 'loky' else min(n_jobs, 40)
-    else:
-        backend = backend if backend is not None else "loky"
+# -------------------- 3. 统一调度入口 --------------------
+def predict(adata, model_obj, all_genes=None, n_jobs=4, batch_size=16384, sigma=1.0):
+    """
+    高性能预测主函数
+    :param model_obj: 包含 model 属性和 name 属性的对象
+    :param n_jobs: 仅在 CPU 模式下使用的进程数
+    :param batch_size: 显存/内存分块大小
+    """
     
-    model2 = model.model.to(device)
-
-    def predict(gene_idx):
-        try:
-            bfreq, bsize = compute_gene_parameters(adata, gene_idx, model2, model.name, device=device)
-            return {
-                "gene_idx": gene_idx,
-                "failed": False,
-                "bfreq": bfreq,
-                "bsize": bsize
-            }        
-        except Exception as e:
-            return {
-                "gene_idx": gene_idx,
-                "failed": True
-            }
     if all_genes is None:
         all_genes = range(adata.n_vars)
+        
+    model = model_obj.model.to("cpu")
+    model.eval()
+    
+    results = []
 
-    para = Parallel(n_jobs=n_jobs, verbose=verbose, backend=backend)
-    tasks = [delayed(predict)(gene_idx) for gene_idx in range(adata.n_vars)]
-    results = para(tasks)
-    adata = save_results(adata, results, model.name+"_")
+    bs = batch_size if batch_size else 16384
+    print(f"Running CPU parallel mode (n_jobs: {n_jobs}, Batch Size: {bs})...")
+    
+    # 将模型转为 CPU 并移除梯度
+    model = model.cpu()
+    
+    def cpu_task(g_idx):
+        try:
+            bfreq, bsize = _predict_single_gene_cpu(
+                adata, g_idx, model, model_obj.name, sigma, bs
+            )
+            return {"gene_idx": g_idx, "failed": False, "bfreq": bfreq, "bsize": bsize}
+        except:
+            return {"gene_idx": g_idx, "failed": True}
+
+    results = Parallel(n_jobs=n_jobs)(delayed(cpu_task)(g) for g in all_genes)
+
+    # 保存并返回结果
+    adata = save_results(adata, results, model_obj.name + "_")
     return adata

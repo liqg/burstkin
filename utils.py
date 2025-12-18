@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 import numpy as np
 import numba as nb
 import torch
@@ -12,10 +13,10 @@ def weights_sampling(data, n_samples, epsilon=0.05):
     return np.random.choice(np.arange(len(data)), size=n_samples, replace=False, p = (data + epsilon) / np.sum(data+epsilon)) 
 
 def _stratified_non_zero(
-    data: np.ndarray, 
-    n_strata: int, 
-    n_samples: int
-) -> np.ndarray:
+    data, 
+    n_strata, 
+    n_samples
+):
     """非零数据分层抽样核心逻辑"""
     sorted_idx = np.argsort(data)
     adjusted_strata = n_strata
@@ -40,7 +41,7 @@ def _stratified_non_zero(
         take = samples_per + 1 if i < remainder else samples_per
         selected.extend(np.random.choice(chunk, take, replace=False))
     
-    return np.array(selected)
+    return np.array(selected, dtype=int)
 
 def cutoff_sampling(
     data: np.ndarray, 
