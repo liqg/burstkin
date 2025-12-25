@@ -3,6 +3,53 @@ import torch
 import torch.nn as nn
 import torch.distributions as dist
 import torch.nn.functional as F
+import torch.special as special
+import numpy as np
+
+class BetaPoissonIntegratorQuad(nn.Module):
+    def __init__(self, n_nodes=64):
+        super().__init__()
+        self.n_nodes = n_nodes
+
+        # 1. 预计算高斯-勒让德节点和权重 (映射到 [0, 1])
+        nodes, weights = np.polynomial.legendre.leggauss(n_nodes)
+        nodes_01 = (nodes + 1) / 2
+        weights_01 = weights / 2
+        
+        # 注册为 Buffer，这样它们会随模型移动到 GPU，且不会被计入梯度更新
+        self.register_buffer('nodes_raw', torch.tensor(nodes_01, dtype=torch.float32))
+        self.register_buffer('weights_raw', torch.tensor(weights_01, dtype=torch.float32))
+
+    def forward(self, alpha, beta, lambda1, x_obs):
+        # 显式确保设备一致性：将 buffer 移动到输入张量所在的设备
+        # 使用 .to(alpha.device) 是处理多 GPU 或 CPU/GPU 切换的最稳妥做法
+        device = alpha.device
+        z = self.nodes_raw.to(device).unsqueeze(1)    # (n_nodes, 1)
+        w = self.weights_raw.to(device).unsqueeze(1)  # (n_nodes, 1)
+
+        # 准备输入维度: (batch_size,) -> (1, batch_size)
+        a = alpha.clamp(min=1e-2).unsqueeze(0)
+        b = beta.clamp(min=1e-2).unsqueeze(0)
+        l1 = lambda1.unsqueeze(0)
+        x = x_obs.unsqueeze(0)
+
+        # --- 1. 计算 Beta 分布对数概率密度 ---
+        # log_B = lgamma(a) + lgamma(b) - lgamma(a+b)
+        log_B = torch.lgamma(a) + torch.lgamma(b) - torch.lgamma(a + b)
+        # 报错位置：这里 z 必须在 GPU 上才能与 a 进行运算
+        log_pdf_beta = (a - 1) * torch.log(z) + (b - 1) * torch.log(1 - z) - log_B
+
+        # --- 2. 计算 Poisson 分布对数概率质量 ---
+        curr_lambda = z * l1
+        log_pmf_poisson = x * torch.log(curr_lambda + 1e-12) - curr_lambda - torch.lgamma(x + 1)
+
+        # --- 3. 整合数值积分 ---
+        combined_log = log_pdf_beta + log_pmf_poisson + torch.log(w)
+        
+        # 在节点维度 (dim=0) 进行 logsumexp
+        log_final_prob = torch.logsumexp(combined_log, dim=0)
+
+        return torch.exp(log_final_prob)
 
 # -------------------- BetaPoisson相关 --------------------
 class BetaPoissonIntegratorMC(nn.Module):
@@ -84,7 +131,7 @@ class BetaPoissonPredictor2(nn.Module):
 class BetaPoissonNLLLoss2(nn.Module):
     def __init__(self, l2_lambda=1e-4, corr_lambda=1e-3):
         super().__init__()
-        self.integrator = BetaPoissonIntegratorMC()
+        self.integrator = BetaPoissonIntegratorQuad()
         self.l2_lambda = l2_lambda
         self.corr_lambda = corr_lambda
         
@@ -151,7 +198,8 @@ class BetaPoissonPredictor3(nn.Module):
 class BetaPoissonNLLLoss3(nn.Module):
     def __init__(self, l2_lambda=1e-4, corr_lambda=1e-3):
         super().__init__()
-        self.integrator = BetaPoissonIntegratorMC()
+        #self.integrator = BetaPoissonIntegratorMC()
+        self.integrator = BetaPoissonIntegratorQuad()
         self.l2_lambda = l2_lambda
         self.corr_lambda = corr_lambda
         

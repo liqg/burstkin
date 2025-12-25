@@ -116,7 +116,7 @@ def preprocess_data(adata, n_neighbors=200, n_pca=50, n_top_genes=2000):
 
     sc.tl.umap(adata)
     # 定义需要尝试的多个分辨率
-    resolutions = [0.5, 1.0, 1.5, 2.0]
+    resolutions = [0.3,0.4,0.5, 1.0, 1.5, 2.0]
     for res in resolutions:
         sc.tl.leiden(adata, flavor="igraph", n_iterations=2, resolution=res, key_added=f"leiden_res_{res}")
     # default 1.0
@@ -135,26 +135,43 @@ def preprocess_data(adata, n_neighbors=200, n_pca=50, n_top_genes=2000):
 
     return adata
 
-# -------------------- 结果保存 --------------------
-def save_results(adata, results, prefix=""):
-    # 初始化参数矩阵（形状: (n_cells, n_genes)）
-    bfreq_matrix = np.zeros((adata.n_obs, adata.n_vars))
-    bsize_matrix = np.zeros((adata.n_obs, adata.n_vars))
-    # 创建基因失败状态数组
-    failed_array = np.zeros(adata.n_vars, dtype=bool)  # 初始化全False
+def reclust(
+    matrix: Union[np.ndarray, spmatrix],  # 支持稠密/稀疏矩阵
+    obs_names: Optional[Sequence[str]] = None,  # 显式标注字符串序列
+    var_names: Optional[Sequence[str]] = None,  # 显式标注字符串序列
+    n_top_genes: int = 2000,  # 显式标注int
+    n_pca: int = 50  # 显式标注int
+) -> AnnData:
+    adata = AnnData(X=matrix.copy())
+    adata.layers["counts"] = adata.X.copy()
     
-    # 将结果填充到矩阵
-    for result in results:
-        gene_idx = result["gene_idx"]
-        if not result['failed']:
-            bfreq_matrix[:, gene_idx] = result["bfreq"]
-            bsize_matrix[:, gene_idx] = result["bsize"]
-        else:
-            failed_array[gene_idx] = True  # 标记失败基因
+    if obs_names is not None:
+        adata.obs_names = obs_names
+    if var_names is not None:
+        adata.var_names = var_names
+    adata.obs['library_size'] = np.asarray(adata.X.sum(axis=1)).flatten()
+
+    sc.pp.normalize_total(adata, target_sum=1e5)
+    sc.pp.log1p(adata)
+      
+    sc.pp.highly_variable_genes(adata, n_top_genes=n_top_genes, flavor='seurat')
+    sc.tl.pca(adata, n_comps=n_pca, svd_solver='arpack')
+    sc.pp.neighbors(adata)
+    sc.tl.umap(adata)
     
-    # 存储失败状态
-    adata.var[prefix+"failed"] = failed_array
-    # 保存到 layers
-    adata.layers[prefix+'bfreq']  = bfreq_matrix 
-    adata.layers[prefix+'bsize'] = bsize_matrix
+    resolutions = [0.3,0.4,0.5, 1.0, 1.5, 2.0]
+    for res in resolutions:
+        sc.tl.leiden(adata, flavor="igraph", n_iterations=2, resolution=res, key_added=f"leiden_res_{res}")
+    adata.obs['leiden'] = adata.obs['leiden_res_1.0']
+
+    # 修复稠密矩阵的.toarray()报错问题
+    if isinstance(adata.X, np.ndarray):
+        adata.var['expr_cell_pcnt'] = (adata.X > 0).sum(axis=0) / adata.n_obs
+        adata.obs['expr_gene_pcnt'] = (adata.X > 0).sum(axis=1) / adata.n_vars
+    else:
+        adata.var['expr_cell_pcnt'] = (adata.X > 0).toarray().sum(axis=0) / adata.n_obs
+        adata.obs['expr_gene_pcnt'] = (adata.X > 0).toarray().sum(axis=1) / adata.n_vars
+    # 兼容R中的seurat
+    adata.layers['counts'] = adata.layers['counts'].astype(np.float64)
+    
     return adata
