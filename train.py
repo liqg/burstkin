@@ -89,11 +89,10 @@ def set_global_seed(seed):
 def train(
     adata, 
     model_name="BP2", 
-    sigma=1.0, 
     lr=3e-3, 
     min_nonzero_rate=0.01, 
     l2_lambda=1e-4, 
-    corr_lambda=1e-4,
+    corr_lambda=0,
     device=None, 
     max_epochs=200, 
     min_epochs=100, 
@@ -211,7 +210,7 @@ def train(
                 try:
                     features1, lambda_base1 = extract_graph_features_numba(
                         adata, neighbor_indices, neighbor_distances,
-                        gene_indices=[g], cell_indices=cell_indices, sigma=sigma)
+                        gene_indices=[g], cell_indices=cell_indices)
                 except NameError:
                     print("错误: 缺少 extract_graph_features_numba 定义。请确保已导入。")
                     return model
