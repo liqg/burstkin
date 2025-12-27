@@ -88,11 +88,10 @@ def set_global_seed(seed):
 
 def train(
     adata, 
-    model_name="BP2", 
+    model_name="BP3", 
     lr=3e-3, 
     min_nonzero_rate=0.01, 
     l2_lambda=1e-4, 
-    corr_lambda=0,
     device=None, 
     max_epochs=200, 
     min_epochs=100, 
@@ -109,7 +108,7 @@ def train(
     device = device if device is not None else get_device()
     target_batch_size = n_genes * n_cells 
     
-    model = sckModel(model_name, l2_lambda=l2_lambda, corr_lambda=corr_lambda)
+    model = sckModel(model_name, l2_lambda=l2_lambda)
         
     model.model = model.model.to(device)
     optimizer = torch.optim.Adam(model.model.parameters(), lr=lr, weight_decay=1e-4)

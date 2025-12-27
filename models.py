@@ -91,71 +91,6 @@ class BetaPoissonIntegratorMC(nn.Module):
         log_mean_prob = torch.logsumexp(log_probs, dim=0) - torch.log(torch.tensor(self.n_samples, device=lambda1.device, dtype=log_probs.dtype))
         return torch.exp(log_mean_prob)
 
-class BetaPoissonPredictor2(nn.Module):
-    """预测kon, koff（动态输入维度）"""
-    def __init__(self, input_dim=24, hidden_dim=32):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Dropout(0.2),  # 添加Dropout防止过拟合
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, 2)  # 输出: kon, koff
-        )
-        self._init_weights()
-    
-    def _init_weights(self):
-        for layer in self.net:
-            if isinstance(layer, nn.Linear):
-                if layer is self.net[-1]:  # 输出层特殊初始化
-                    nn.init.normal_(layer.weight, mean=0.0, std=0.01)
-                    nn.init.constant_(layer.bias[0], 1)
-                    nn.init.constant_(layer.bias[1], 1) 
-                else:  # 隐藏层
-                    nn.init.xavier_normal_(layer.weight)
-                    nn.init.constant_(layer.bias, 0.01)                    
-    
-    def forward(self, x):
-        params = self.net(x)
-
-        assert torch.isfinite(params).all()
-        
-        kon = torch.exp(torch.clamp(params[:, 0], min=-7, max=7))
-        koff = torch.exp(torch.clamp(params[:, 1], min=-7, max=7))     
-
-        return kon, koff, None
-
-class BetaPoissonNLLLoss2(nn.Module):
-    def __init__(self, l2_lambda=1e-4, corr_lambda=1e-3):
-        super().__init__()
-        self.integrator = BetaPoissonIntegratorQuad()
-        self.l2_lambda = l2_lambda
-        self.corr_lambda = corr_lambda
-        
-    def forward(self, params_pred, x_obs, library_size, mean_log1p):
-        kon, koff, _ = params_pred
-        ksyn = torch.expm1(mean_log1p) * (kon+koff)/kon * (library_size / 1e5)
-        bsize = ksyn/koff
-        prob = self.integrator(kon, koff, ksyn, x_obs)
-        prob = torch.clamp(prob, min=1e-8)
-        
-        # 计算L2正则化项
-        l2_loss = self.l2_lambda * (torch.mean(kon**2) + torch.mean(bsize**2))
-        
-        # --- correlation constraint logic ---
-        kon_norm = (kon - torch.mean(kon)) / (torch.std(kon) + 1e-8)  # 避免除以0
-        bsize_norm = (bsize - torch.mean(bsize)) / (torch.std(bsize) + 1e-8)
-        covariance = torch.mean(kon_norm * bsize_norm) 
-        corr_penalty = self.corr_lambda * torch.max(torch.tensor(0.0, device=kon.device), -covariance)
-        
-        # Combine all loss components
-        total_loss = -torch.log(prob).mean() + l2_loss + corr_penalty
-        
-        return total_loss
-
 class BetaPoissonPredictor3(nn.Module):
     """预测kon, koff, ksyn（动态输入维度）"""
     def __init__(self, input_dim=24, hidden_dim=32):
@@ -196,12 +131,11 @@ class BetaPoissonPredictor3(nn.Module):
         return kon, koff, ksyn
 
 class BetaPoissonNLLLoss3(nn.Module):
-    def __init__(self, l2_lambda=1e-4, corr_lambda=1e-3):
+    def __init__(self, l2_lambda=1e-4):
         super().__init__()
         #self.integrator = BetaPoissonIntegratorMC()
         self.integrator = BetaPoissonIntegratorQuad()
         self.l2_lambda = l2_lambda
-        self.corr_lambda = corr_lambda
         
     def forward(self, params_pred, x_obs, library_size, mean_log1p):
         kon, koff, ksyn = params_pred
@@ -212,14 +146,8 @@ class BetaPoissonNLLLoss3(nn.Module):
         
         l2_loss = self.l2_lambda * (torch.mean(kon**2) + torch.mean(bsize**2))
         
-        # --- correlation constraint logic ---
-        kon_norm = (kon - torch.mean(kon)) / (torch.std(kon) + 1e-8)  # 避免除以0
-        bsize_norm = (bsize - torch.mean(bsize)) / (torch.std(bsize) + 1e-8)
-        covariance = torch.mean(kon_norm * bsize_norm) 
-        corr_penalty = self.corr_lambda * torch.max(torch.tensor(0.0, device=kon.device), -covariance)
-        
         # Combine all loss components
-        total_loss = -torch.log(prob).mean() + l2_loss + corr_penalty
+        total_loss = -torch.log(prob).mean() + l2_loss
         
         return total_loss        
 
@@ -262,11 +190,10 @@ class NegativeBinomialPredictor2(nn.Module):
         return r, b, None
 
 class NegativeBinomialNLLLoss2(nn.Module):
-    def __init__(self, eps=1e-8, l2_lambda=1e-4, corr_lambda=1e-3):
+    def __init__(self, eps=1e-8, l2_lambda=1e-4):
         super().__init__()
         self.eps = eps
         self.l2_lambda = l2_lambda
-        self.corr_lambda = corr_lambda
 
     def forward(self, params_pred, x_obs, library_size, mean_log1p):
         r, b, _ = params_pred
@@ -282,107 +209,26 @@ class NegativeBinomialNLLLoss2(nn.Module):
         loss = -nb_dist.log_prob(x_obs)
         l2_loss = self.l2_lambda * (torch.mean(r**2) + torch.mean(b**2))
         
-        # --- correlation constraint logic ---
-        r_norm = (r - torch.mean(r)) / (torch.std(r) + 1e-8)  # 避免除以0
-        bsize_norm = (b - torch.mean(b)) / (torch.std(b) + 1e-8)
-        covariance = torch.mean(r_norm * bsize_norm) 
-        corr_penalty = self.corr_lambda * torch.max(torch.tensor(0.0, device=r.device), -covariance)
-        
         # Combine all loss components
-        total_loss = loss.mean() + l2_loss + corr_penalty
+        total_loss = loss.mean() + l2_loss
         
         return total_loss
-
-class NegativeBinomialPredictor3(nn.Module):
-    def __init__(self, input_dim=24, hidden_dim=32):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Dropout(0.2),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, 3)  # 输出: kon, koff, ksyn
-        )
-        self._init_weights()
-    
-    def _init_weights(self):
-        for layer in self.net:
-            if isinstance(layer, nn.Linear):
-                if layer is self.net[-1]:  # 输出层特殊初始化
-                    nn.init.normal_(layer.weight, mean=0.0, std=0.01)
-                    nn.init.constant_(layer.bias[0], 1)  #  
-                    nn.init.constant_(layer.bias[1], 1)  # 
-                    nn.init.constant_(layer.bias[2], 1)  # 
-                else:  # 隐藏层
-                    nn.init.xavier_normal_(layer.weight)
-                    nn.init.constant_(layer.bias, 0.01)
-    
-    def forward(self, x):
-        params = self.net(x)
-        assert torch.isfinite(params).all()
-        
-        # 使用指数函数确保参数为正
-        kon = torch.exp(torch.clamp(params[:, 0], min=-7, max=7))
-        koff = torch.exp(torch.clamp(params[:, 1], min=-7, max=7))
-        ksyn = torch.exp(torch.clamp(params[:, 2], min=-7, max=7))
-
-        r = kon * (1 + kon + koff) / koff
-        b = ksyn * koff /(kon + koff) / (1 + kon + koff)
-
-        return r, b, None
-
-class NegativeBinomialNLLLoss3(nn.Module):
-    def __init__(self, eps=1e-8, l2_lambda=1e-4, corr_lambda=1e-3):
-        super().__init__()
-        self.eps = eps
-        self.l2_lambda = l2_lambda
-        self.corr_lambda = corr_lambda
-
-    def forward(self, params_pred, x_obs, library_size, mean_log1p):
-        r, b, _ = params_pred
-        
-        # 负二项分布的均值rb, 归一化来调整b
-        adj_b = torch.clamp(b * (library_size / 1e5), min=self.eps, max=1e5)
-
-        # 创建负二项分布实例
-        nb_dist = torch.distributions.NegativeBinomial(
-            total_count=r, 
-            logits=torch.log(adj_b)
-        )
-        # 计算负对数似然
-        loss = -nb_dist.log_prob(x_obs)
-        l2_loss = self.l2_lambda * (torch.mean(r**2) + torch.mean(b**2))
-        # --- correlation constraint logic ---
-        r_norm = (r - torch.mean(r)) / (torch.std(r) + 1e-8)  # 避免除以0
-        bsize_norm = (b - torch.mean(b)) / (torch.std(b) + 1e-8)
-        covariance = torch.mean(r_norm * bsize_norm) 
-        corr_penalty = self.corr_lambda * torch.max(torch.tensor(0.0, device=r.device), -covariance)
-        
-        # Combine all loss components
-        total_loss = loss.mean() + l2_loss + corr_penalty
-        
-        return total_loss        
 
 # -------------------- sckModel 类 --------------------
 class sckModel:
     def __init__(self, name: str, input_dim: int = 24, hidden_dim: int = 32, 
-                 l2_lambda: float = 1e-4, corr_lambda: float = 1e-4):
+                 l2_lambda: float = 1e-4):
         """
         初始化 sckModel，并根据名称自动加载对应的预测器和损失函数。
         
         参数:
-            name (str): 模型名称，如 "BP2", "BP3", "NB2", "NB3"。
+            name (str): 模型名称，如 "BP3", "NB2"。
             input_dim (int): 输入特征维度，默认为 24。
             hidden_dim (int): 隐藏层维度，默认为 32。
             l2_lambda (float): L2 正则化系数。
-            corr_lambda (float): 相关性惩罚项系数。
         """
         self.name = name
         self.l2_lambda = l2_lambda
-        self.corr_lambda = corr_lambda
         self.loss_history = []  # 收集训练 Step 的平均损失
         self.model = None       # 存储 PyTorch 模型 (Predictor)
         self.loss_fn = None     # 存储 PyTorch 损失函数 (NLLLoss)
@@ -394,18 +240,12 @@ class sckModel:
         """根据模型名称加载对应的预测器和损失函数。"""
         if self.name == "NB2":
             self.model = NegativeBinomialPredictor2(input_dim, hidden_dim)
-            self.loss_fn = NegativeBinomialNLLLoss2(l2_lambda=self.l2_lambda, corr_lambda=self.corr_lambda)
-        elif self.name == "NB3":
-            self.model = NegativeBinomialPredictor3(input_dim, hidden_dim)
-            self.loss_fn = NegativeBinomialNLLLoss3(l2_lambda=self.l2_lambda, corr_lambda=self.corr_lambda)
-        elif self.name == "BP2":
-            self.model = BetaPoissonPredictor2(input_dim, hidden_dim)
-            self.loss_fn = BetaPoissonNLLLoss2(l2_lambda=self.l2_lambda, corr_lambda=self.corr_lambda)
+            self.loss_fn = NegativeBinomialNLLLoss2(l2_lambda=self.l2_lambda)
         elif self.name == "BP3":
             self.model = BetaPoissonPredictor3(input_dim, hidden_dim)
-            self.loss_fn = BetaPoissonNLLLoss3(l2_lambda=self.l2_lambda, corr_lambda=self.corr_lambda)
+            self.loss_fn = BetaPoissonNLLLoss3(l2_lambda=self.l2_lambda)
         else:
             raise ValueError(f"Unsupported model_name: {self.name}")
 
     def __repr__(self):
-        return f"sckModel(name='{self.name}', l2_lambda={self.l2_lambda}, corr_lambda={self.corr_lambda}, model={self.model.__class__.__name__}, loss_fn={self.loss_fn.__class__.__name__})"
+        return f"sckModel(name='{self.name}', l2_lambda={self.l2_lambda}, model={self.model.__class__.__name__}, loss_fn={self.loss_fn.__class__.__name__})"
