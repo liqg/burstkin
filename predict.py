@@ -1,10 +1,14 @@
 # -*- coding: utf-8 -*-
+import os
+import math
+import numba as nb
 import numpy as np
 import torch
 import torch.nn as nn
 from concurrent.futures import ThreadPoolExecutor
 from joblib import Parallel, delayed
 from .features import extract_graph_features_numba
+
 
 # -------------------- 2. CPU 核心预测引擎 (多进程并行) --------------------
 def _predict_single_gene_cpu(adata, gene_idx, model, model_name, batch_size):
@@ -51,47 +55,73 @@ def _predict_single_gene_cpu(adata, gene_idx, model, model_name, batch_size):
     return bfreq_all, bsize_all, ksyn_all
 
 # -------------------- 3. 统一调度入口 --------------------
-def predict(adata, model_obj, all_genes=None, n_jobs=8, batch_size=16384) :
+def predict(adata, model_obj, all_genes=None, n_jobs=None, batch_size=16384):
     """
-    高性能预测主函数
-    :param model_obj: 包含 model 属性和 name 属性的对象
-    :param n_jobs: 仅在 CPU 模式下使用的进程数
-    :param batch_size: 显存/内存分块大小
+    动态资源分配预测函数
+    逻辑：n_threads_numba = ceil(n_cells / 1000)，剩余核心分给 n_jobs (基因并行)
     """
+    # 1. 获取系统总核心和总细胞数
+    total_cores = os.cpu_count() or 1
+    n_cells = adata.n_obs
     
+    # 2. 计算每个基因提取特征时 Numba 需要的线程数
+    # 每 1000 个细胞分配一个核心，最小 1 个，最大不超过总核心数
+    threads_per_gene = max(1, min(total_cores, math.ceil(n_cells / 200)))
+    
+    # 3. 计算可以同时并行的基因数量 (n_jobs)
+    # 确保 n_jobs * threads_per_gene <= total_cores
+    if n_jobs is None:
+        n_jobs = max(1, total_cores // threads_per_gene)
+    
+    print(f"--- Parallel Strategy ---")
+    print(f"Total Cells: {n_cells} | Total Cores: {total_cores}")
+    print(f"Numba threads (per gene): {threads_per_gene}")
+    print(f"Joblib workers (genes in parallel): {n_jobs}")
+    print(f"Resource usage: {n_jobs * threads_per_gene} / {total_cores} cores")
+
+    # 4. 准备基因索引
     if all_genes is None:
-        all_genes = range(adata.n_vars)
-        
+        all_genes = list(range(adata.n_vars))
+    
+    # 将模型移至 CPU
     model = model_obj.model.to("cpu")
     model.eval()
     
-    results = []
+    # 5. 任务分块 (减少进程间通信频率)
+    # 建议每个进程处理的基因数至少为 1，或者按比例分配
+    chunk_size = max(1, len(all_genes) // (n_jobs * 2))
+    gene_chunks = [all_genes[i:i + chunk_size] for i in range(0, len(all_genes), chunk_size)]
 
-    bs = batch_size if batch_size else 16384
-    #print(f"Running CPU parallel mode (n_jobs: {n_jobs}, Batch Size: {bs})...")
-    
-    # 将模型转为 CPU 并移除梯度
-    model = model.cpu()
-    
-    def cpu_task(g_idx):
-        try:
-            bfreq, bsize, ksyn = _predict_single_gene_cpu(
-                adata, g_idx, model, model_obj.name, bs
-            )
-            if model_obj.name == "BP3":
-                return {"gene_idx": g_idx, "failed": False, "bfreq": bfreq, "bsize": bsize, "ksyn": ksyn}
-            else:
-                return {"gene_idx": g_idx, "failed": False, "bfreq": bfreq, "bsize": bsize}
-        except:
-            print(f"Warning: Gene {g_idx} failed prediction.")
-            import traceback
-            traceback.print_exc() # 这会打印出到底是哪一行代码报错，以及报错原因
-            return {"gene_idx": g_idx, "failed": True}
+    def cpu_batch_task(g_indices):
+        # 显式设置当前进程的 Numba 线程数
+        nb.set_num_threads(threads_per_gene)
+        
+        batch_results = []
+        for g_idx in g_indices:
+            try:
+                # 预测逻辑
+                res = _predict_single_gene_cpu(
+                    adata, g_idx, model, model_obj.name, batch_size
+                )
+                
+                # 解包 (支持 NB2 和 BP3 等不同模型)
+                bfreq, bsize, *ksyn = res
+                record = {"gene_idx": g_idx, "failed": False, "bfreq": bfreq, "bsize": bsize}
+                if model_obj.name == "BP3" and ksyn:
+                    record["ksyn"] = ksyn[0]
+                batch_results.append(record)
+            except Exception as e:
+                batch_results.append({"gene_idx": g_idx, "failed": True})
+        return batch_results
 
-    results = Parallel(n_jobs=n_jobs)(delayed(cpu_task)(g) for g in all_genes)
+    # 6. 调度执行
+    results_nested = Parallel(n_jobs=n_jobs, backend="loky")(
+        delayed(cpu_batch_task)(chunk) for chunk in gene_chunks
+    )
 
-    # 保存并返回结果
-    adata = save_results(adata, results, model_obj.name + "_")
+    # 7. 展平结果并保存
+    flat_results = [item for sublist in results_nested for item in sublist]
+    adata = save_results(adata, flat_results, model_obj.name + "_")
     return adata
 
 # -------------------- 结果保存 --------------------

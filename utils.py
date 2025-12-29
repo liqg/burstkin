@@ -167,11 +167,18 @@ def manual_column_quantiles(arr_2d, quantiles):
 
 @nb.njit(parallel=True)
 def _extract_features_core(expr_matrix, neighbor_indices, neighbor_distances,
-                          cell_indices, sigma):
+                           cell_indices, sigma, library_size_logz, expr_cell_pcnt):
+    """
+    Numba 核心加速函数
+    features 列索引说明:
+    0-1: mean, std | 2-11: quantiles | 12-13: weighted_mean, weighted_std | 14-23: weighted_quantiles
+    24: library_size_logz | 25: expr_cell_pcnt
+    """
     n_genes = expr_matrix.shape[1]
     n_cells = len(cell_indices)
-    features = np.zeros((n_cells * n_genes, 24))
+    features = np.zeros((n_cells * n_genes, 26))
     means_log1p_values = np.zeros(n_cells * n_genes)
+    
     sigma_sq = sigma ** 2
     quantiles = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0])
     
@@ -180,29 +187,29 @@ def _extract_features_core(expr_matrix, neighbor_indices, neighbor_distances,
         neighbors = neighbor_indices[i_cell]
         distances = neighbor_distances[i_cell]
         
-        # 计算高斯权重
-        weights = calculate_gaussian_weights(distances, sigma_sq)
-        
         # 获取邻居表达数据
         neighbor_expr = expr_matrix[neighbors]
+        weights = calculate_gaussian_weights(distances, sigma_sq)
+        sum_w = np.sum(weights)
         
-        # 计算非加权统计量
+        # 1. 基础统计量 (0-11)
         means_log1p, stds_log1p = manual_column_stats(neighbor_expr)
         quantile_values = manual_column_quantiles(neighbor_expr, quantiles)
         
-        # 计算加权统计量
+        # 2. 加权统计量 (12-23)
         weighted_avg = np.empty(n_genes)
         weighted_std = np.empty(n_genes)
         for g in range(n_genes):
-            avg = np.sum(neighbor_expr[:, g] * weights) / np.sum(weights)
+            avg = np.sum(neighbor_expr[:, g] * weights) / sum_w
             weighted_avg[g] = avg
-            weighted_std[g] = np.sqrt(np.sum(weights * (neighbor_expr[:, g] - avg)**2) / np.sum(weights))
+            weighted_std[g] = np.sqrt(np.sum(weights * (neighbor_expr[:, g] - avg)**2) / sum_w)
         
         weighted_quantiles = compute_weighted_quantiles(neighbor_expr, weights, quantiles)
         
-        # 填充特征矩阵
+        # 3. 填充结果
         start = cell_idx * n_genes
         end = start + n_genes
+        
         features[start:end, 0] = means_log1p
         features[start:end, 1] = stds_log1p
         features[start:end, 2:12] = quantile_values.T
@@ -210,6 +217,10 @@ def _extract_features_core(expr_matrix, neighbor_indices, neighbor_distances,
         features[start:end, 13] = weighted_std
         features[start:end, 14:24] = weighted_quantiles.T
         
-        means_log1p_values[start:end] = means_log1p + 1e-4
+        # --- 核心特征注入 ---
+        features[start:end, 24] = library_size_logz[i_cell]  # 当前细胞库大小 (广播到所有基因)
+        features[start:end, 25] = expr_cell_pcnt            # 当前选定基因组的表达普及率
+        
+        means_log1p_values[start:end] = means_log1p + 1e-6
     
     return features, means_log1p_values

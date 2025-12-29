@@ -90,6 +90,7 @@ def train(
     adata, 
     model_name="BP3", 
     lr=3e-3, 
+    target_sum=None,
     min_nonzero_rate=0.01, 
     l2_lambda=1e-4, 
     device=None, 
@@ -108,7 +109,9 @@ def train(
     device = device if device is not None else get_device()
     target_batch_size = n_genes * n_cells 
     
-    model = sckModel(model_name, l2_lambda=l2_lambda)
+    if target_sum is None:
+        target_sum = np.percentile(adata.obs['library_size'], 75)
+    model = sckModel(model_name, l2_lambda=l2_lambda, target_sum=target_sum)
         
     model.model = model.model.to(device)
     optimizer = torch.optim.Adam(model.model.parameters(), lr=lr, weight_decay=1e-4)
@@ -185,7 +188,7 @@ def train(
             current_genes = [group[k % len(group)] for group in gene_groups]
             current_genes = np.array(current_genes, dtype=int)
             
-            features_np_full = np.zeros((target_batch_size, 24), dtype=np.float32)
+            features_np_full = np.zeros((target_batch_size, model.input_dim), dtype=np.float32)
             means_log1p_np_full = np.zeros(target_batch_size, dtype=np.float32)
             x_obs_np_full = np.zeros(target_batch_size, dtype=np.float32)
             library_size_np_full = np.zeros(target_batch_size, dtype=np.float32)
@@ -300,3 +303,114 @@ def train(
 
     print(f"\n训练完成。已达到最大 Epochs {max_epochs}。模型 {model_name} 已返回。")
     return model
+
+
+import numpy as np
+import torch
+import math
+import gc
+from torch.utils.data import IterableDataset
+
+class ActivePointSampler(IterableDataset):
+    def __init__(self, adata, threshold=0.1, non_active_ratio=0.2, batch_size=4096, n_groups=10):
+        super().__init__()
+        self.adata = adata
+        self.batch_size = batch_size
+        self.n_groups = n_groups
+        self.non_active_ratio = non_active_ratio
+        
+        # 1. 识别活跃点：处理可能存在的稀疏矩阵
+        def get_mask(layer_name, val_threshold):
+            data = self.adata.layers[layer_name]
+            # 如果是 scipy 稀疏矩阵，先转为 dense bool 矩阵
+            if hasattr(data, "toarray"):
+                return (data.toarray() > val_threshold)
+            return (data > val_threshold)
+
+        counts_mask = get_mask('counts', 0)
+        means_mask = get_mask('neighbor_means', threshold)
+        
+        # 修复点：确保变量名一致
+        active_mask = counts_mask | means_mask
+        
+        # 2. 预存每个基因的细胞分组
+        self.gene_data = {}
+        all_genes_stats = []
+        
+        print(f"正在构建活跃索引池 (阈值 > {threshold})...")
+        for g in range(adata.n_vars):
+            # 获取当前基因的活跃细胞索引
+            active_cells = np.where(active_mask[:, g])[0]
+            if len(active_cells) == 0: continue
+            
+            # 获取非活跃细胞索引
+            non_active_cells = np.where(~active_mask[:, g])[0]
+            
+            self.gene_data[g] = {
+                'active': active_cells, 
+                'non_active': non_active_cells,
+                'n_active': len(active_cells)
+            }
+            all_genes_stats.append((g, len(active_cells)))
+
+        # 3. 构建多路轮询的分层结构
+        all_genes_stats.sort(key=lambda x: x[1], reverse=True)
+        sorted_indices = [x[0] for x in all_genes_stats]
+        
+        groups_raw = np.array_split(sorted_indices, n_groups)
+        self.groups = [list(np.random.permutation(g)) for g in groups_raw]
+        
+        self.reset()
+
+    def reset(self):
+        """每个 Epoch 重置指针并打乱内部顺序"""
+        self.cell_pointers = {g: {'a': 0, 'na': 0} for g in self.gene_data.keys()}
+        self.group_gene_ptrs = [0] * self.n_groups
+        self.finished_groups = [False] * self.n_groups
+        
+        for g in self.gene_data:
+            np.random.shuffle(self.gene_data[g]['active'])
+            np.random.shuffle(self.gene_data[g]['non_active'])
+
+    def __iter__(self):
+        self.reset()
+        while not all(self.finished_groups):
+            batch_genes = []
+            batch_cells = []
+            
+            while len(batch_cells) < self.batch_size and not all(self.finished_groups):
+                for i in range(self.n_groups):
+                    if self.finished_groups[i]: continue
+                        
+                    group_gene_list = self.groups[i]
+                    gene_ptr = self.group_gene_ptrs[i]
+                    target_gene = group_gene_list[gene_ptr]
+                    
+                    data = self.gene_data[target_gene]
+                    ptr = self.cell_pointers[target_gene]
+                    
+                    # 每次抽取一小块活跃点
+                    n_a = min(64, len(data['active']) - ptr['a'])
+                    # 按比例抽取非活跃点
+                    n_na = min(int(n_a * self.non_active_ratio), len(data['non_active']) - ptr['na'])
+                    
+                    if n_a > 0:
+                        c_a = data['active'][ptr['a'] : ptr['a'] + n_a]
+                        c_na = data['non_active'][ptr['na'] : ptr['na'] + n_na]
+                        
+                        combined = np.concatenate([c_a, c_na])
+                        batch_cells.extend(combined.tolist())
+                        batch_genes.extend([target_gene] * len(combined))
+                        
+                        ptr['a'] += n_a
+                        ptr['na'] += n_na
+                    
+                    if ptr['a'] >= len(data['active']):
+                        self.group_gene_ptrs[i] += 1
+                        if self.group_gene_ptrs[i] >= len(group_gene_list):
+                            self.finished_groups[i] = True
+                    
+                    if len(batch_cells) >= self.batch_size: break
+            
+            if batch_genes:
+                yield np.array(batch_genes), np.array(batch_cells)

@@ -131,16 +131,17 @@ class BetaPoissonPredictor3(nn.Module):
         return kon, koff, ksyn
 
 class BetaPoissonNLLLoss3(nn.Module):
-    def __init__(self, l2_lambda=1e-4):
+    def __init__(self, l2_lambda=1e-4, target_sum=1e4):
         super().__init__()
         #self.integrator = BetaPoissonIntegratorMC()
         self.integrator = BetaPoissonIntegratorQuad()
         self.l2_lambda = l2_lambda
+        self.target_sum = target_sum
         
     def forward(self, params_pred, x_obs, library_size, mean_log1p):
         kon, koff, ksyn = params_pred
         bsize = ksyn/koff
-        lambda1 = ksyn * (library_size / 1e5)
+        lambda1 = ksyn * (library_size / self.target_sum)
         prob = self.integrator(kon, koff, lambda1, x_obs)
         prob = torch.clamp(prob, min=1e-8, max=1.0)
         
@@ -190,15 +191,16 @@ class NegativeBinomialPredictor2(nn.Module):
         return r, b, None
 
 class NegativeBinomialNLLLoss2(nn.Module):
-    def __init__(self, eps=1e-8, l2_lambda=1e-4):
+    def __init__(self, eps=1e-8, l2_lambda=1e-4, target_sum=1e4):
         super().__init__()
         self.eps = eps
         self.l2_lambda = l2_lambda
+        self.target_sum = target_sum
 
     def forward(self, params_pred, x_obs, library_size, mean_log1p):
         r, b, _ = params_pred
         # 负二项分布的均值rb, 归一化来调整b
-        adj_b = torch.clamp(b * (library_size / 1e5), min=self.eps, max=1e4)
+        adj_b = torch.clamp(b * (library_size / self.target_sum), min=self.eps, max=1e4)
 
         # 创建负二项分布实例
         nb_dist = torch.distributions.NegativeBinomial(
@@ -216,36 +218,35 @@ class NegativeBinomialNLLLoss2(nn.Module):
 
 # -------------------- sckModel 类 --------------------
 class sckModel:
-    def __init__(self, name: str, input_dim: int = 24, hidden_dim: int = 32, 
+    def __init__(self, name: str, input_dim: int = 26, hidden_dim: int = 32, target_sum: float = 1e4,
                  l2_lambda: float = 1e-4):
         """
         初始化 sckModel，并根据名称自动加载对应的预测器和损失函数。
         
         参数:
             name (str): 模型名称，如 "BP3", "NB2"。
-            input_dim (int): 输入特征维度，默认为 24。
+            input_dim (int): 输入特征维度，默认为 26。
             hidden_dim (int): 隐藏层维度，默认为 32。
             l2_lambda (float): L2 正则化系数。
         """
         self.name = name
+        self.input_dim = input_dim
+        self.hidden_dim = hidden_dim
         self.l2_lambda = l2_lambda
+        self.target_sum = target_sum
         self.loss_history = []  # 收集训练 Step 的平均损失
         self.model = None       # 存储 PyTorch 模型 (Predictor)
         self.loss_fn = None     # 存储 PyTorch 损失函数 (NLLLoss)
         
-        # 自动加载模型和损失函数
-        self._load_model_and_loss(input_dim, hidden_dim)
-
-    def _load_model_and_loss(self, input_dim, hidden_dim):
         """根据模型名称加载对应的预测器和损失函数。"""
         if self.name == "NB2":
             self.model = NegativeBinomialPredictor2(input_dim, hidden_dim)
-            self.loss_fn = NegativeBinomialNLLLoss2(l2_lambda=self.l2_lambda)
+            self.loss_fn = NegativeBinomialNLLLoss2(l2_lambda=self.l2_lambda, target_sum=self.target_sum)
         elif self.name == "BP3":
             self.model = BetaPoissonPredictor3(input_dim, hidden_dim)
-            self.loss_fn = BetaPoissonNLLLoss3(l2_lambda=self.l2_lambda)
+            self.loss_fn = BetaPoissonNLLLoss3(l2_lambda=self.l2_lambda, target_sum=self.target_sum)
         else:
             raise ValueError(f"Unsupported model_name: {self.name}")
 
     def __repr__(self):
-        return f"sckModel(name='{self.name}', l2_lambda={self.l2_lambda}, model={self.model.__class__.__name__}, loss_fn={self.loss_fn.__class__.__name__})"
+        return f"sckModel(name='{self.name}', l2_lambda={self.l2_lambda}, target_sum={self.target_sum}, model={self.model.__class__.__name__}, loss_fn={self.loss_fn.__class__.__name__})"

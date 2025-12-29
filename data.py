@@ -88,13 +88,15 @@ def preprocess_data(adata, n_neighbors=200, n_pca=50, n_top_genes=2000):
     """单细胞数据预处理：返回数据、KNN邻居索引、距离矩阵及library size"""
     adata.var_names_make_unique()
 
-    # 计算原始library size（标准化前）
+    # 计算原始library size
     adata.obs['library_size'] = np.asarray(adata.X.sum(axis=1)).flatten()
+    # z-score log(library_size)
+    adata.obs['library_size_logz'] = (np.log1p(adata.obs['library_size']) - np.log1p(adata.obs['library_size']).mean()) / np.log1p(adata.obs['library_size']).std()
 
     # Saving count data
     adata.layers["counts"] = adata.X.copy()
     
-    sc.pp.normalize_total(adata, target_sum=1e5)
+    sc.pp.normalize_total(adata, target_sum=np.median(adata.obs['library_size']))
     adata.layers['scale_counts'] = adata.X.toarray()
     # Logarithmize the data
     sc.pp.log1p(adata)
