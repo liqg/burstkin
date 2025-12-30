@@ -46,4 +46,44 @@ def simulate_bp3(adata, layer_prefix="BP3_"):
     
     return sim_matrix
 
+import numpy as np
+from scipy.stats import beta, poisson, bernoulli
 
+def simulate_zbp3(adata, layer_prefix="ZBP3_"):
+    """
+    基于 ZBP3 预测的 kon, bsize, ksyn, pi 生成模拟计数矩阵。
+    逻辑：
+    1. 门控开关：s ~ Bernoulli(pi)，如果 s=1，则计数固定为 0
+    2. 动力学采样：如果 s=0，则 x ~ Poisson(Beta(kon, koff) * ksyn)
+    """
+    # 1. 提取参数
+    # 确保这些 layer 在 adata 中已存在
+    kon = adata.layers[f'{layer_prefix}bfreq']
+    bsize = adata.layers[f'{layer_prefix}bsize']
+    ksyn = adata.layers[f'{layer_prefix}ksyn']
+    pi = adata.layers[f'{layer_prefix}pi']
+    
+    # 计算 koff
+    # 使用 eps 防止除以 0
+    koff = ksyn / (bsize + 1e-8)
+    
+    # 2. 生成“完全关闭”的掩码 (Gate Mask)
+    # pi 是基因完全关闭的概率。如果 bernoulli 采样为 1，则代表该基因被“封杀”为 0
+    # 注意：bernoulli.rvs(pi) 中 1 的概率是 pi
+    is_silenced = bernoulli.rvs(pi)
+    
+    # 3. 执行 Beta-Poisson 动力学采样
+    # 从 Beta 分布采样激活比例 z
+    z = beta.rvs(kon, koff)
+    
+    # 计算 Poisson 均值
+    lam = z * ksyn
+    
+    # 从 Poisson 分布采样计数
+    bp_counts = poisson.rvs(lam)
+    
+    # 4. 结合门控逻辑
+    # 如果 is_silenced == 1，结果为 0；如果 is_silenced == 0，保留 BP 采样结果
+    sim_matrix = (1 - is_silenced) * bp_counts
+    
+    return sim_matrix.astype(np.float32)

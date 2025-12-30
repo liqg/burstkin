@@ -91,9 +91,86 @@ class BetaPoissonIntegratorMC(nn.Module):
         log_mean_prob = torch.logsumexp(log_probs, dim=0) - torch.log(torch.tensor(self.n_samples, device=lambda1.device, dtype=log_probs.dtype))
         return torch.exp(log_mean_prob)
 
+class ZifBetaPoissonPredictor3(nn.Module):
+    def __init__(self, input_dim=None, hidden_dim=32):
+        super().__init__()
+        # 共享的主干网络（提取细胞状态特征）
+        self.backbone = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(0.2),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU()
+        )
+        
+        # 分支 1：预测动力学参数 (kon, koff, ksyn)
+        self.head_params = nn.Linear(hidden_dim, 3)
+        
+        # 分支 2：预测“完全关闭”概率 pi (Gate branch)
+        self.head_gate = nn.Linear(hidden_dim, 1)
+        
+        self._init_weights()
+
+    def _init_weights(self):
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.xavier_normal_(m.weight)
+                nn.init.constant_(m.bias, 0.01)
+        # 对 gate 分支进行特殊初始化，初始倾向于“不关闭”
+        nn.init.constant_(self.head_gate.bias, -2.0) 
+
+    def forward(self, x):
+        feat = self.backbone(x)
+        
+        # 动力学参数输出
+        params = self.head_params(feat)
+        kon = torch.exp(torch.clamp(params[:, 0], min=-7, max=7))
+        koff = torch.exp(torch.clamp(params[:, 1], min=-7, max=7))
+        ksyn = torch.exp(torch.clamp(params[:, 2], min=-7, max=7))
+        
+        # 预测关闭概率 pi (使用 sigmoid 限制在 0-1)
+        # pi = 1 表示完全关闭，pi = 0 表示完全由 BP 分布控制
+        pi = torch.sigmoid(self.head_gate(feat)).squeeze(-1)
+        
+        return kon, koff, ksyn, pi
+
+class ZifBetaPoissonNLLLoss3(nn.Module):
+    def __init__(self, l2_lambda=1e-4, target_sum=1e4):
+        super().__init__()
+        self.integrator = BetaPoissonIntegratorQuad()
+        self.l2_lambda = l2_lambda
+        self.target_sum = target_sum
+        
+    def forward(self, model_output, x_obs, library_size):
+        # 解包模型输出
+        kon, koff, ksyn, pi = model_output
+        pi = pi.squeeze(-1)
+        
+        # 计算 BP 部分的概率 P_bp(x)
+        lambda1 = ksyn * (library_size / self.target_sum)
+        prob_bp = self.integrator(kon, koff, lambda1, x_obs)
+        prob_bp = torch.clamp(prob_bp, min=1e-10, max=1.0)
+        
+        # 核心逻辑：零膨胀混合概率
+        # 当 x_obs > 0 时，is_zero 为 0；当 x_obs == 0 时，is_zero 为 1
+        is_zero = (x_obs < 1e-5).float()
+        
+        # 混合概率公式：
+        # P_total = pi * [x==0] + (1 - pi) * P_bp(x)
+        total_prob = is_zero * pi + (1 - pi) * prob_bp
+        
+        # 负对数似然
+        nll_loss = -torch.log(total_prob + 1e-10).mean()
+        
+        # 正则化项
+        bsize = ksyn / koff
+        reg_loss = self.l2_lambda * (torch.mean(kon**2) + torch.mean(bsize**2) + torch.mean(pi))
+        
+        return nll_loss + reg_loss
+
 class BetaPoissonPredictor3(nn.Module):
     """预测kon, koff, ksyn（动态输入维度）"""
-    def __init__(self, input_dim=24, hidden_dim=32):
+    def __init__(self, input_dim=None, hidden_dim=32):
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(input_dim, hidden_dim),
@@ -138,7 +215,7 @@ class BetaPoissonNLLLoss3(nn.Module):
         self.l2_lambda = l2_lambda
         self.target_sum = target_sum
         
-    def forward(self, params_pred, x_obs, library_size, mean_log1p):
+    def forward(self, params_pred, x_obs, library_size):
         kon, koff, ksyn = params_pred
         bsize = ksyn/koff
         lambda1 = ksyn * (library_size / self.target_sum)
@@ -155,7 +232,7 @@ class BetaPoissonNLLLoss3(nn.Module):
 # -------------------- NegativeBinomial相关 --------------------
 class NegativeBinomialPredictor2(nn.Module):
     """预测负二项分布的r, b"""
-    def __init__(self, input_dim=24, hidden_dim=32):
+    def __init__(self, input_dim=None, hidden_dim=32):
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(input_dim, hidden_dim),
@@ -197,7 +274,7 @@ class NegativeBinomialNLLLoss2(nn.Module):
         self.l2_lambda = l2_lambda
         self.target_sum = target_sum
 
-    def forward(self, params_pred, x_obs, library_size, mean_log1p):
+    def forward(self, params_pred, x_obs, library_size):
         r, b, _ = params_pred
         # 负二项分布的均值rb, 归一化来调整b
         adj_b = torch.clamp(b * (library_size / self.target_sum), min=self.eps, max=1e4)
@@ -214,6 +291,89 @@ class NegativeBinomialNLLLoss2(nn.Module):
         # Combine all loss components
         total_loss = loss.mean() + l2_loss
         
+        return total_loss
+
+class ZifNegativeBinomialPredictor2(nn.Module):
+    """预测零膨胀负二项分布的 r, b, pi"""
+    def __init__(self, input_dim=None, hidden_dim=32):
+        super().__init__()
+        # 共享主干网络
+        self.backbone = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(0.2),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU()
+        )
+        
+        # 分支 1: NB参数 (r, b)
+        self.head_nb = nn.Linear(hidden_dim, 2)
+        # 分支 2: 零膨胀概率 (pi)
+        self.head_pi = nn.Linear(hidden_dim, 1)
+        
+        self._init_weights()
+    
+    def _init_weights(self):
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.xavier_normal_(m.weight)
+                nn.init.constant_(m.bias, 0.01)
+        
+        # 特殊初始化输出层
+        nn.init.normal_(self.head_nb.weight, mean=0.0, std=0.01)
+        nn.init.constant_(self.head_nb.bias[0], 1.5) # r
+        nn.init.constant_(self.head_nb.bias[1], 1.0) # b
+        
+        # pi 分支：初始偏置设为 -2.0，使 pi 初始值约等于 0.12，倾向于非零膨胀状态
+        nn.init.constant_(self.head_pi.bias, -2.0)
+
+    def forward(self, x):
+        feat = self.backbone(x)
+        
+        # 计算 r 和 b
+        nb_params = self.head_nb(feat)
+        r = torch.exp(torch.clamp(nb_params[:, 0], min=-3, max=6))
+        b = torch.exp(torch.clamp(nb_params[:, 1], min=-3, max=6))
+        
+        # 计算 pi，并压缩维度到 (BatchSize,)
+        pi = torch.sigmoid(self.head_pi(feat)).squeeze(-1)
+        
+        return r, b, pi
+
+class ZifNegativeBinomialNLLLoss2(nn.Module):
+    def __init__(self, eps=1e-8, l2_lambda=1e-4, target_sum=1e4):
+        super().__init__()
+        self.eps = eps
+        self.l2_lambda = l2_lambda
+        self.target_sum = target_sum
+
+    def forward(self, params_pred, x_obs, library_size):
+        r, b, pi = params_pred
+        
+        # 1. 调整 b (bsize) 以适配库大小
+        adj_b = torch.clamp(b * (library_size / self.target_sum), min=self.eps, max=1e4)
+
+        # 2. 计算标准负二项分布的概率密度
+        nb_dist = torch.distributions.NegativeBinomial(
+            total_count=r, 
+            logits=torch.log(adj_b)
+        )
+        log_nb_prob = nb_dist.log_prob(x_obs)
+        prob_nb = torch.exp(log_nb_prob)
+
+        # 3. 零膨胀混合逻辑
+        # x_obs 为 0 的掩码
+        is_zero = (x_obs < 1e-5).float()
+        
+        # 混合概率: P = pi (if x=0) + (1-pi) * P_nb
+        # 数值稳定性：加上 eps 防止 log(0)
+        prob_total = is_zero * pi + (1 - pi) * prob_nb
+        nll_loss = -torch.log(prob_total + self.eps)
+
+        # 4. 正则化 (只惩罚物理参数 r 和 b，不惩罚概率 pi)
+        l2_loss = self.l2_lambda * (torch.mean(r**2) + torch.mean(b**2))
+        
+        total_loss = nll_loss.mean() + l2_loss
         return total_loss
 
 # -------------------- sckModel 类 --------------------
@@ -242,9 +402,15 @@ class sckModel:
         if self.name == "NB2":
             self.model = NegativeBinomialPredictor2(input_dim, hidden_dim)
             self.loss_fn = NegativeBinomialNLLLoss2(l2_lambda=self.l2_lambda, target_sum=self.target_sum)
+        elif self.name == "ZNB2":
+            self.model = ZifNegativeBinomialPredictor2(input_dim, hidden_dim)
+            self.loss_fn = ZifNegativeBinomialNLLLoss2(l2_lambda=self.l2_lambda, target_sum=self.target_sum)
         elif self.name == "BP3":
             self.model = BetaPoissonPredictor3(input_dim, hidden_dim)
             self.loss_fn = BetaPoissonNLLLoss3(l2_lambda=self.l2_lambda, target_sum=self.target_sum)
+        elif self.name == "ZBP3":
+            self.model = ZifBetaPoissonPredictor3(input_dim, hidden_dim)
+            self.loss_fn = ZifBetaPoissonNLLLoss3(l2_lambda=self.l2_lambda, target_sum=self.target_sum)
         else:
             raise ValueError(f"Unsupported model_name: {self.name}")
 
