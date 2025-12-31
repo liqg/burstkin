@@ -71,148 +71,211 @@ import math
 import gc
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
+
 def train(
     adata, 
     model_name="BP3", 
     lr=3e-3, 
     target_sum=None,
-    min_nonzero_rate=0.1, 
-    l2_lambda=1e-4, 
+    min_nonzero_rate=0.01, 
+    l2_lambda=1e-5, 
     device=None, 
-    max_epochs=600,    # 总 Step 限制
-    min_epochs=300, 
-    n_genes=200,       # 每步抽取的基因数 (分组数)
-    n_cells=200,       # 每个基因抽取的细胞数
-    print_loss=True, 
-    min_delta=0.001, 
-    min_pcnt=0.05, 
+    max_epochs=300, 
+    min_epochs=100, 
+    n_genes=200, 
+    n_cells=200, 
+    gpu_batch_size=4096, 
+    print_loss=False, 
+    min_delta=0.01, 
+    min_pcnt=0.02, 
     patience=40
 ):
-    device = device if device is not None else ('cuda' if torch.cuda.is_available() else 'cpu')
+    """
+    """
+    device = device if device is not None else get_device()
     target_batch_size = n_genes * n_cells 
     
     if target_sum is None:
         target_sum = np.percentile(adata.obs['library_size'], 75)
+    model = sckModel(model_name, l2_lambda=l2_lambda, target_sum=target_sum)
+        
+    model.model = model.model.to(device)
+    optimizer = torch.optim.Adam(model.model.parameters(), lr=lr, weight_decay=1e-4)
     
-    # 1. --- 初始化模型与组件 ---
-    model_obj = sckModel(model_name, l2_lambda=l2_lambda, target_sum=target_sum)
-    model_obj.model = model_obj.model.to(device)
-    optimizer = torch.optim.Adam(model_obj.model.parameters(), lr=lr, weight_decay=1e-4)
-    
-    # 初始化向量化特征提取器 (仅返回特征)
-    extractor = PointFeatureExtractor(adata)
-    early_stopper = EarlyStopper(model_obj.model, optimizer, patience=patience, min_delta=min_delta)
+    # 早停初始化
+    try:
+        early_stopper = EarlyStopper(model.model, optimizer, window_size=10, patience=patience, min_delta=min_delta)
+    except NameError:
+        print("警告: 缺少 EarlyStopper 定义，跳过早停。")
+        class MockStopper:
+            def __init__(self, patience): self.no_improve_count = 0; self.patience = patience
+            def check_stop(self, loss):
+                self.no_improve_count += 1
+                return self.no_improve_count > self.patience * 10 
+        early_stopper = MockStopper(patience)
 
-    # 2. --- 基因分层准备 ---
+
+    # --- I. 基因预过滤 --- 
     all_genes_idx = np.where(adata.var['expr_cell_pcnt'] > min_pcnt)[0]
     n_gene_groups = n_genes
     
-    # 计算每个 Super-Epoch 包含的内层 Step 数
     max_steps_per_super_epoch = math.ceil(len(all_genes_idx) / n_gene_groups)
 
-    print("\n--- 训练配置 (Super-Epoch | 纯特征 Loss) ---")
-    print(f"总 Step 限制: {max_epochs} | 每轮 Steps: {max_steps_per_super_epoch}")
+    print("\n--- 训练配置 ---")
+    print(f"总训练 Epoch 限制: {max_epochs}")
+    print(f"每个 Super-Epoch 包含的 Steps: {max_steps_per_super_epoch}")
+    print(f"目标 Target Batch Size: {target_batch_size}")
 
-    current_epoch = 0 # 对应总 Step 计数
+    super_epoch = 0
+    current_epoch = 0 
 
-    # --- 3. 外部循环 (Super-Epoch: 负责基因重新分组) ---
+    neighbor_indices = adata.uns['neighbor_indices']
+    neighbor_distances = adata.uns['neighbor_distances']
+
+    extractor = PointFeatureExtractor(adata)
+    # --- II. 外部循环 (Super-Epoch) ---
     while current_epoch < max_epochs:
         
-        # A. --- 重新分组 (依赖外部随机种子状态) ---
-        gene_groups = create_stratified_groups(
-            all_genes_idx, 
-            adata.var['expr_cell_pcnt'].iloc[all_genes_idx].values, 
-            n_gene_groups
+        # 1. --- 重新分组 ---
+        try:
+            gene_groups = create_stratified_groups(
+                all_genes_idx, 
+                adata.var['expr_cell_pcnt'].iloc[all_genes_idx].values, 
+                n_gene_groups
+            )
+        except NameError:
+            print("错误: 缺少 create_stratified_groups 定义，无法进行分层抽样。")
+            return model
+        
+        # 2. 重新初始化学习率调度器
+        scheduler = CosineAnnealingLR(
+            optimizer, 
+            T_max=max_steps_per_super_epoch, 
+            eta_min=1e-3 
         )
         
-        # 学习率调度器：以当前 Super-Epoch 长度为周期
-        scheduler = CosineAnnealingLR(optimizer, T_max=max_steps_per_super_epoch, eta_min=1e-3)
-        
         if print_loss:
-             print(f"\n[Super-Epoch] 开启新一轮基因分组训练...")
-
-        # --- B. 内部循环 (Steps: 梯度更新) ---
+             print(f"\n--- Super-Epoch {super_epoch + 1}: 重新分组，开始 {max_steps_per_super_epoch} Steps 训练 ---")
+        
+        # 3. --- 内部训练循环 (Steps/Mini-Epochs) ---
         for step in range(max_steps_per_super_epoch):
+            
             if current_epoch >= max_epochs:
-                break
+                break 
             
-            model_obj.model.train()
+            model.model.train()
+            total_loss = 0.0
             
-            # --- 阶段 1: 坐标收集 ---
-            batch_c_indices = []
-            batch_g_indices = []
+            k = step 
             
-            for group in gene_groups:
-                # 基因抽样：组内循环顺序取样
-                g = group[step % len(group)]
+            # --- Step 1 & 2: 基因抽样、细胞抽样和特征提取 ---
+            current_genes = [group[k % len(group)] for group in gene_groups]
+            current_genes = np.array(current_genes, dtype=int)
+            
+            features_np_full = np.zeros((target_batch_size, model.input_dim), dtype=np.float32)
+            x_obs_np_full = np.zeros(target_batch_size, dtype=np.float32)
+            library_size_np_full = np.zeros(target_batch_size, dtype=np.float32)
+
+            n_success_genes = 0
+            
+            for gene_idx_in_batch, g in enumerate(current_genes):
                 
-                # 细胞抽样
-                cell_indices = cutoff_sampling(
-                    adata.layers["neighbor_means"][:, g].flatten(), 10, n_cells
-                )
+                # 细胞抽样: 使用 cutoff_sampling
+                try:
+                    cell_indices = cutoff_sampling(adata.layers["neighbor_means"][:, g].flatten(), 10, n_cells)
+                except NameError:
+                    print("错误: 缺少 cutoff_sampling 定义。")
+                    return model
                 
-                # 非零比例检查 (直接在稀疏矩阵上索引)
-                if (adata.layers['counts'][cell_indices, g] > 0).sum() / n_cells < min_nonzero_rate:
+                # 非零比例检查 
+                if np.sum(adata.layers['counts'][cell_indices, g].toarray().flatten() > 0) / n_cells < min_nonzero_rate:
                     continue
 
-                batch_c_indices.append(cell_indices)
-                batch_g_indices.append(np.full(n_cells, g))
+                # 特征提取: 使用 extractor
+                try:
+                    features1 = extractor.extract(cell_indices, np.full_like(cell_indices, g))
+                except NameError:
+                    print("错误: 缺少 extract_graph_features_numba 定义。请确保已导入。")
+                    return model
+                
+                # 数据填充
+                features1 = np.asarray(features1, dtype=np.float32)
+                
+                i = n_success_genes * n_cells
+                j = i + n_cells
+                
+                features_np_full[i:j, :] = features1
+                x_obs_np_full[i:j] = adata.layers['counts'][cell_indices, g].toarray().flatten().astype(np.float32)
+                library_size_np_full[i:j] = adata.obs['library_size'].iloc[cell_indices].values.astype(np.float32)
 
-            if not batch_c_indices:
+                n_success_genes += 1
+            
+            actual_batch_size = n_success_genes * n_cells
+
+            if actual_batch_size == 0:
+                if print_loss:
+                    print(f"Step {step + 1}: 警告：所有基因均因非零比例过低而被跳过。跳过此 Step。")
                 current_epoch += 1
                 scheduler.step()
                 continue
-
-            # 展平所有坐标为一维向量
-            bc_idx = np.concatenate(batch_c_indices)
-            bg_idx = np.concatenate(batch_g_indices)
-
-            # --- 阶段 2: 向量化特征提取 ---
-            # extractor.extract 仅返回特征矩阵 (target_batch_size, input_dim)
-            features_torch = extractor.extract(bc_idx, bg_idx)
-
-            # --- 阶段 3: 提取目标值与库大小 (不再提取 neighbor_means) ---
-            # 1. 提取观测计数 x_obs
-            x_obs = torch.from_numpy(
-                np.array(adata.layers['counts'][bc_idx, bg_idx]).flatten().astype(np.float32)
-            ).to(device)
             
-            # 2. 提取库大小 lib_size
-            lib_size = torch.from_numpy(
-                adata.obs['library_size'].values[bc_idx].astype(np.float32)
-            ).to(device)
+            # 根据成功基因数截断数据
+            features_np_full = features_np_full[:actual_batch_size]
+            x_obs_np_full = x_obs_np_full[:actual_batch_size]
+            library_size_np_full = library_size_np_full[:actual_batch_size]
             
-            # 搬运特征
-            feat = features_torch.to(device)
-
-            # --- 阶段 4: 模型更新 (单步全量更新) ---
+            
+            # Target Batch 内部随机打乱 (SGD 优化)
+            shuffle_idx = np.random.permutation(actual_batch_size)
+            
+            features_np_full = features_np_full[shuffle_idx]
+            x_obs_np_full = x_obs_np_full[shuffle_idx]
+            library_size_np_full = library_size_np_full[shuffle_idx]
+            
             optimizer.zero_grad(set_to_none=True)
+            total_batches_processed = 0
             
-            preds = model_obj.model(feat)
-            # 简化后的 Loss 函数调用：不再传入 means_log1p
-            loss = model_obj.loss_fn(preds, x_obs, lib_size)
-            
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model_obj.model.parameters(), 1.0)
-            optimizer.step()
+            # --- Step 3: 梯度累积循环 ---
+            ACCUMULATION_STEPS_ACTUAL = math.ceil(actual_batch_size / gpu_batch_size)
 
-            # --- 阶段 5: 记录与反馈 ---
-            avg_loss = loss.item()
-            model_obj.loss_history.append(avg_loss)
-            
-            if print_loss and (current_epoch % 10 == 0):
-                print(f"Step {current_epoch+1:04d} | Loss: {avg_loss:.4f} | Samples: {len(bc_idx)}")
-
-            # 早停检查
-            if current_epoch >= min_epochs and early_stopper.check_stop(avg_loss):
-                print(f"早停触发于总 Step {current_epoch+1}")
-                return model_obj
+            for j in range(0, actual_batch_size, gpu_batch_size):
+                end_j = min(j + gpu_batch_size, actual_batch_size)
                 
-            scheduler.step()
+                # 数据切片、转换为 Tensor
+                features = torch.from_numpy(features_np_full[j:end_j]).float().to(device)
+                x_obs = torch.from_numpy(x_obs_np_full[j:end_j]).float().to(device)
+                library_size = torch.from_numpy(library_size_np_full[j:end_j]).float().to(device)
+                
+                predictions = model.model(features)
+                loss = model.loss_fn(predictions, x_obs, library_size)
+                
+                (loss / ACCUMULATION_STEPS_ACTUAL).backward()
+                total_loss += loss.item()
+                total_batches_processed += 1
+
+            # 权重更新
+            torch.nn.utils.clip_grad_norm_(model.model.parameters(), 1.0)
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+                    
+            # --- 损失、早停和调度 (以 Step 为单位) ---
+            avg_step_loss = total_loss / total_batches_processed if total_batches_processed > 0 else 0.0
+            
+            if print_loss and current_epoch % 50 == 0:
+                print(f"Epoch {current_epoch+1:03d}/{max_epochs} (Super-Epoch {super_epoch+1}, Step {step+1}/{max_steps_per_super_epoch}) | Loss: {avg_step_loss:.4f} | LR: {optimizer.param_groups[0]['lr']:.6f}")
+            
+            if device == 'cuda': torch.cuda.empty_cache()
+            gc.collect() 
+            # 早停检查
+            model.loss_history.append(avg_step_loss)
+            if current_epoch >= min_epochs and early_stopper.check_stop(avg_step_loss):
+                print(f"早停触发于总 Epoch {current_epoch+1}")
+                return model
+                
+            scheduler.step() 
             current_epoch += 1 
+        
+        super_epoch += 1 
 
-        # --- C. 周期结束显存管理 ---
-        gc.collect()
-        if device == 'cuda': torch.cuda.empty_cache()
-
-    return model_obj
+    print(f"\n训练完成。已达到最大 Epochs {max_epochs}。模型 {model_name} 已返回。")
+    return model
