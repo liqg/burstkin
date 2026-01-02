@@ -71,14 +71,13 @@ import math
 import gc
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
-
 def train(
     adata, 
     model_name="BP3", 
     lr=3e-3, 
     target_sum=None,
     min_nonzero_rate=0.01, 
-    l2_lambda=1e-5, 
+    l2_lambda=1e-4, 
     device=None, 
     max_epochs=300, 
     min_epochs=100, 

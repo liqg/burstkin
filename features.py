@@ -71,13 +71,21 @@ def _extract_point_features_core(expr_matrix, neighbor_indices, neighbor_distanc
         else:
             weights = np.ones_like(weights) / len(weights)
 
-        # 4. 计算统计量 (针对单个基因向量)
-        # 基础统计
-        m = np.mean(sample_expr)
-        s = np.std(sample_expr)
+        # 必须先 exp(x) - 1 还原到原始计数空间
+        counts_sample = np.exp(sample_expr) - 1.0
+        n_obs = len(counts_sample)
         
-        # 还原到 count level 计算 mean_log1p (对应你原来的逻辑)
-        count_level_mean = np.mean(np.exp(sample_expr) - 1)
+        # 计算原始计数的均值
+        m_counts = np.sum(counts_sample) / n_obs
+        
+        # 计算原始计数的样本标准差 (ddof=1)
+        s_counts = 0.0
+        if n_obs > 1:
+            # 严格使用 V1 的样本方差校正公式: n/(n-1) * (mean_sq - sq_mean)
+            # 或者直接计算无偏估计
+            sq_diff_sum = np.sum((counts_sample - m_counts)**2)
+            var_counts = sq_diff_sum / (n_obs - 1)
+            s_counts = np.sqrt(max(var_counts, 0.0))
 
         # 分位数
         sorted_expr = np.sort(sample_expr)
@@ -89,8 +97,8 @@ def _extract_point_features_core(expr_matrix, neighbor_indices, neighbor_distanc
         w_q_vals = _get_weighted_quantiles(sample_expr, weights, quantiles)
 
         # 5. 填充特征 (26维)
-        features[i, 0] = np.log1p(count_level_mean) # mean
-        features[i, 1] = s                         # std
+        features[i, 0] = np.log1p(m_counts) # mean
+        features[i, 1] = np.log1p(s_counts)                       # std
         features[i, 2:12] = q_vals                 # quantiles (10)
         features[i, 12] = w_avg                    # weighted_mean
         features[i, 13] = w_std                    # weighted_std
