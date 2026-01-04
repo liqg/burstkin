@@ -28,9 +28,9 @@ def _predict_gene_chunk_task(adata_ref, gene_indices, model_cpu, model_name, bat
             bsize_g = np.zeros(n_cells, dtype=np.float32) - 1
             ksyn_g = None
             pi_g = None
-            if model_name == "BP3" or model_name == "ZBP3":
+            if model_name == "BP3":
                 ksyn_g = np.zeros(n_cells, dtype=np.float32) - 1
-            if model_name == "ZBP3" or model_name == "ZNB2":
+            if model_name == "ZNB2":
                 pi_g = np.zeros(n_cells, dtype=np.float32) - 1
 
             # 分批处理细胞
@@ -44,17 +44,17 @@ def _predict_gene_chunk_task(adata_ref, gene_indices, model_cpu, model_name, bat
                 # 2. 推理 (CPU)
                 outputs = model_cpu(feat_t)
                 
-                x1 = outputs[0].numpy()
-                x2 = outputs[1].numpy()
+                x1 = outputs[:,0].numpy()
+                x2 = outputs[:,1].numpy()
                 
-                if model_name == "BP3" or model_name == "ZBP3":
-                    ksyn = outputs[2].numpy()
+                if model_name == "BP3":
+                    x3 = outputs[:,2].numpy()
+                    x1 = np.exp(x1)
+                    x2 = np.exp(x2)
+                    x3 = np.exp(x3)
                     bfreq_g[start:end] = x1
-                    bsize_g[start:end] = ksyn / x2
-                    ksyn_g[start:end] = ksyn
-                    if model_name == "ZBP3":
-                        pi = outputs[3].numpy()
-                        pi_g[start:end] = pi
+                    bsize_g[start:end] = x3 / x2
+                    ksyn_g[start:end] = x3
                 elif model_name == "NB2" or model_name == "ZNB2":
                     bfreq_g[start:end] = x1
                     bsize_g[start:end] = x2
@@ -84,8 +84,8 @@ def predict(adata, model_obj, all_genes=None, n_jobs=None, batch_size=16384):
     total_cores = os.cpu_count() or 1
     n_cells = adata.n_obs
     
-    # 每 1000 个细胞分配一个 Numba 线程
-    threads_per_gene = max(1, min(total_cores, math.ceil(n_cells / 1000)))
+    # 每 1000 个细胞分配一个 Numba 线程，最多 10 个
+    threads_per_gene = max(1, min(10, math.ceil(n_cells / 1000)))
     
     # 剩余核心分给 n_jobs (基因并行)
     if n_jobs is None:

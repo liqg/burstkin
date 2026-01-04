@@ -64,7 +64,6 @@ def create_stratified_groups(x, y, n_groups):
     shuffled_groups = [np.random.permutation(g) for g in groups]
     return shuffled_groups
 
-# -*- coding: utf-8 -*-
 import numpy as np
 import torch
 import math
@@ -78,6 +77,7 @@ def train(
     target_sum=None,
     min_nonzero_rate=0.01, 
     l2_lambda=1e-4, 
+    smooth_lambda=1e-4, 
     device=None, 
     max_epochs=300, 
     min_epochs=100, 
@@ -96,7 +96,7 @@ def train(
     
     if target_sum is None:
         target_sum = np.percentile(adata.obs['library_size'], 75)
-    model = sckModel(model_name, l2_lambda=l2_lambda, target_sum=target_sum)
+    model = sckModel(model_name, l2_lambda=l2_lambda, smooth_lambda=smooth_lambda, target_sum=target_sum)
         
     model.model = model.model.to(device)
     optimizer = torch.optim.Adam(model.model.parameters(), lr=lr, weight_decay=1e-4)
@@ -132,6 +132,8 @@ def train(
     neighbor_distances = adata.uns['neighbor_distances']
 
     extractor = PointFeatureExtractor(adata)
+    # 用于保存历史记录的列表
+    history_list = []
     # --- II. 外部循环 (Super-Epoch) ---
     while current_epoch < max_epochs:
         
@@ -237,6 +239,7 @@ def train(
             # --- Step 3: 梯度累积循环 ---
             ACCUMULATION_STEPS_ACTUAL = math.ceil(actual_batch_size / gpu_batch_size)
 
+            step_losses = {"total": 0.0, "nll": 0.0, "l2": 0.0, "smooth": 0.0}
             for j in range(0, actual_batch_size, gpu_batch_size):
                 end_j = min(j + gpu_batch_size, actual_batch_size)
                 
@@ -245,8 +248,11 @@ def train(
                 x_obs = torch.from_numpy(x_obs_np_full[j:end_j]).float().to(device)
                 library_size = torch.from_numpy(library_size_np_full[j:end_j]).float().to(device)
                 
-                predictions = model.model(features)
-                loss = model.loss_fn(predictions, x_obs, library_size)
+                loss, loss_components = model.loss_fn(model.model, features, x_obs, library_size)
+                
+                # 累加各部分损失值
+                for k in step_losses.keys():
+                    step_losses[k] += loss_components[k].item()                
                 
                 (loss / ACCUMULATION_STEPS_ACTUAL).backward()
                 total_loss += loss.item()
@@ -256,6 +262,31 @@ def train(
             torch.nn.utils.clip_grad_norm_(model.model.parameters(), 1.0)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
+            
+            # --- 计算平均损失和占比 ---
+            if total_batches_processed > 0:
+                avg_loss = {k: v / total_batches_processed for k, v in step_losses.items()}
+                total_val = avg_loss["total"]
+                
+                # 构造这一行的记录
+                record = {
+                    "epoch": current_epoch + 1,
+                    "super_epoch": super_epoch + 1,
+                    "step": step + 1,
+                    "loss_total": avg_loss["total"],
+                    "loss_nll": avg_loss["nll"],
+                    "loss_l2": avg_loss["l2"],
+                    "loss_smooth": avg_loss["smooth"],
+                    # 计算占比 (%)
+                    "pcnt_nll": (avg_loss["nll"] / total_val) * 100,
+                    "pcnt_l2": (avg_loss["l2"] / total_val) * 100,
+                    "pcnt_smooth": (avg_loss["smooth"] / total_val) * 100,
+                    "lr": optimizer.param_groups[0]['lr']
+                }
+                history_list.append(record)
+                avg_step_loss = avg_loss["total"] # 用于早停检查
+            else:
+                avg_step_loss = 0.0
                     
             # --- 损失、早停和调度 (以 Step 为单位) ---
             avg_step_loss = total_loss / total_batches_processed if total_batches_processed > 0 else 0.0
@@ -276,5 +307,6 @@ def train(
         
         super_epoch += 1 
 
+    model.loss_history = pd.DataFrame(history_list)
     print(f"\n训练完成。已达到最大 Epochs {max_epochs}。模型 {model_name} 已返回。")
     return model
