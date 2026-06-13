@@ -6,9 +6,24 @@ from joblib import Parallel, delayed
 from typing import Optional, List, Union
 
 # -------------------- 权重矩阵构建 --------------------
-def _get_knn_w(adata, cell_indices: Optional[Union[List[int], np.ndarray]] = None, 
+def _get_knn_w(adata, cell_indices: Optional[Union[List[int], np.ndarray]] = None,
               weight_matrix: str = 'connectivities') -> W:
-    """从AnnData中提取KNN权重矩阵，转为libpysal.W对象"""
+    """从 AnnData 提取 KNN 图权重矩阵并转为 libpysal.W 对象。
+
+    Parameters
+    ----------
+    adata : AnnData
+        包含 KNN 图的 AnnData 对象 (需运行过 sc.pp.neighbors)。
+    cell_indices : list or ndarray, optional
+        细胞子集索引（用于只计算部分细胞）。
+    weight_matrix : str, default='connectivities'
+        使用的权重矩阵名称 ('connectivities' 或 'distances')。
+
+    Returns
+    -------
+    w : libpysal.weights.W
+        空间权重矩阵对象。
+    """
     # 验证权重矩阵是否存在
     if weight_matrix not in adata.obsp:
         raise ValueError(f"权重矩阵 '{weight_matrix}' 不在adata.obsp中！请先运行scanpy.pp.neighbors构建KNN")
@@ -35,24 +50,41 @@ def _get_knn_w(adata, cell_indices: Optional[Union[List[int], np.ndarray]] = Non
 
 # -------------------- 基础Moran's I计算 --------------------
 def _calculate_moran_i_w(expression_data: np.ndarray, weight_matrix: W) -> dict:
-    """基础Moran's I计算：输入基因表达数组和权重矩阵，输出统计结果"""
-    # 验证输入
+    r"""计算单个表达向量的全局 Moran's I。
+
+    Moran's I 衡量空间自相关，公式:
+        I = (n / ΣᵢΣⱼwᵢⱼ) · (ΣᵢΣⱼwᵢⱼ(xᵢ-x̄)(xⱼ-x̄)) / (Σᵢ(xᵢ-x̄)²)
+
+    其中 wᵢⱼ 为空间权重（此处为 KNN 邻接矩阵）。
+
+    Parameters
+    ----------
+    expression_data : ndarray, shape (n_cells,)
+        基因表达向量。
+    weight_matrix : W
+        libpysal 空间权重矩阵。
+
+    Returns
+    -------
+    result : dict
+        - moran_i: Moran's I 统计量
+        - expected_i: 零假设下的期望值
+        - p_value_norm: 正态近似 p 值
+        - p_value_sim: 置换检验 p 值（推荐）
+    """
     if len(expression_data) == 0:
-        raise ValueError("expression_data不能为空！")
+        raise ValueError("expression_data 不能为空！")
     if len(expression_data) != weight_matrix.n:
-        raise ValueError(f"表达数据长度（{len(expression_data)}）与权重矩阵大小（{weight_matrix.n}）不匹配！")
-    
-    # 计算Moran's I（esda核心函数）
+        raise ValueError(f"表达数据长度 ({len(expression_data)}) 与权重矩阵大小 ({weight_matrix.n}) 不匹配！")
+
     moran = esda.Moran(expression_data, weight_matrix)
-    
-    # 整理结果（包含关键统计量）
+
     result = {
-        'moran_i': round(moran.I, 4),          # Moran's I值（核心指标）
-        'expected_i': round(moran.EI, 4),      # 期望I值（随机分布时的理论值）
-        'p_value_norm': round(moran.p_norm, 4),# 正态近似p值（适用于大样本）
-        'p_value_sim': round(moran.p_sim, 4)  # 置换检验p值（更适合非正态数据，推荐）
+        'moran_i': round(moran.I, 4),
+        'expected_i': round(moran.EI, 4),
+        'p_value_norm': round(moran.p_norm, 4),
+        'p_value_sim': round(moran.p_sim, 4),
     }
-    
     return result
 
 # -------------------- 单基因计算辅助函数 --------------------
@@ -79,11 +111,41 @@ def _calculate_moran_single_gene(adata, gene_info: tuple, w: W, cell_indices: Op
     return result
 
 # -------------------- 批量Moran's I计算 --------------------
-def calculate_moran_i(adata, gene_names: Optional[Union[List[str],str]] = None,
-                                    cell_indices: Optional[Union[List[int], np.ndarray]] = None,
-                                    weight_matrix: str = 'connectivities', layer: str = '',
-                                    n_jobs: int = 10, verbose: int = 0, backend: str = 'loky') -> pd.DataFrame:
-    """多基因批量计算Moran's I：支持并行，输出排序后的DataFrame"""
+def calculate_moran_i(adata, gene_names: Optional[Union[List[str], str]] = None,
+                     cell_indices: Optional[Union[List[int], np.ndarray]] = None,
+                     weight_matrix: str = 'connectivities', layer: str = '',
+                     n_jobs: int = 10, verbose: int = 0,
+                     backend: str = 'loky') -> pd.DataFrame:
+    """批量计算多个基因的空间自相关 (Moran's I)。
+
+    使用 Joblib 并行计算，常用于筛选具有显著空间表达模式的基因。
+
+    Parameters
+    ----------
+    adata : AnnData
+        预处理后的 AnnData 对象。
+    gene_names : list of str or str, optional
+        要计算的基因名列表或单个基因名。默认为所有基因。
+    cell_indices : list or ndarray, optional
+        细胞子集索引。
+    weight_matrix : str, default='connectivities'
+        使用的空间权重矩阵。
+    layer : str, default=''
+        使用的表达矩阵层。空字符串表示 adata.X。
+    n_jobs : int, default=10
+        并行进程数。
+    verbose : int, default=0
+        Joblib 输出详细程度。
+    backend : str, default='loky'
+        Joblib 并行后端。
+
+    Returns
+    -------
+    df_results : pd.DataFrame
+        按 Moran's I 降序排列的结果表，包含:
+        - gene_name: 基因名
+        - moran_i, expected_i, p_value_norm, p_value_sim
+    """
     # 1. 筛选有效基因
     if gene_names is not None:
         if isinstance(gene_names, str):

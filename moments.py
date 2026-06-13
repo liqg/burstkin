@@ -3,16 +3,46 @@ import pandas as pd
 from scipy.sparse import issparse
 
 def compute_knn_mom(adata, layer='scale_counts', mode='NB'):
-    """
-    使用 AnnData 邻域索引计算局部矩估计。
-    
-    参数:
-    adata: AnnData 对象
-    layer: 使用的 count 矩阵层名 (默认 'scale_counts')
-    mode: '3-param' (Peccoud 三参数, BP模型) 或 '2-param' (NB 爆发模型)
-    
-    返回:
-    dict: 包含 'f' (频率), 's' (大小) 和 'mu' (仅 3-param) 的数组
+    r"""基于 KNN 邻域的局部矩估计 (Local Method of Moments)。
+
+    对每个细胞，基于其 KNN 邻居计算爆发参数的矩估计。
+    用于与神经网络预测结果进行对比验证。
+
+    两种模式:
+
+    **NB (2-参数, Negative Binomial):**
+        假设 X ~ NB(f, s), 其中 f = burst frequency, s = burst size:
+            f = μ / s,   s = (σ² - μ) / μ
+
+    **BP (3-参数, Beta-Poisson / Peccoud):**
+        使用前三阶阶乘矩 (r₁, r₂, r₃) 估计爆发参数:
+            r₁ = E[X]
+            r₂ = E[X(X-1)] / E[X]
+            r₃ = E[X(X-1)(X-2)] / E[X(X-1)]
+
+        Peccoud 估计量:
+            f = 2r₁(r₃ - r₂) / (r₁r₂ - 2r₁r₃ + r₂r₃)         [频率]
+            μ = 2(r₃-r₂)(r₁-r₃)(r₂-r₁) / ((r₁r₂-2r₁r₃+r₂r₃)(r₁-2r₂+r₃))   [off-rate]
+            v = (2r₁r₃ - r₁r₂ - r₂r₃) / (r₁ - 2r₂ + r₃)        [synthesis rate]
+            s = v / μ                                             [burst size]
+
+    Parameters
+    ----------
+    adata : AnnData
+        预处理后的 AnnData 对象（需要 neighbor_indices）。
+    layer : str, default='scale_counts'
+        使用的表达矩阵层。
+    mode : str, default='NB'
+        估计模式: 'NB' (2-参数) 或 'BP' (3-参数)。
+
+    Returns
+    -------
+    res : dict
+        包含:
+        - 'gene': 基因名称列表
+        - 'bfreq': (n_genes, n_cells) 爆发频率
+        - 'bsize': (n_genes, n_cells) 爆发大小
+        - 'ksyn': (n_genes, n_cells) 合成速率 (仅 BP 模式)
     """
     # 1. 提取数据
     # counts 形状为 (n_cells, n_genes)
@@ -92,16 +122,30 @@ def compute_knn_mom(adata, layer='scale_counts', mode='NB'):
 
 
 def compute_global_mom(adata, layer='scale_counts', mode='NB'):
-    """
-    计算全群细胞的全局矩估计 (Global Method of Moments)。
-    
-    参数:
-    adata: AnnData 对象
-    layer: 使用的 count 矩阵层名 (默认 'scale_counts')
-    mode: 'BP' (Peccoud 三参数, Binary Process模型) 或 'NB' (两参数爆发模型)
-    
-    返回:
-    dict: 包含每个基因全局 'f' (频率), 's' (大小) 和 'mu' (仅 BP) 的字典
+    r"""计算全群细胞的全局矩估计 (Global Method of Moments)。
+
+    与 compute_knn_mom 不同，此函数使用所有细胞的表达数据
+    计算每个基因的全局矩（不依赖 KNN 邻域）。
+
+    数学形式和 mode 选项与 compute_knn_mom 相同。
+
+    Parameters
+    ----------
+    adata : AnnData
+        预处理后的 AnnData 对象。
+    layer : str, default='scale_counts'
+        使用的表达矩阵层。若不存在，回退到 adata.X。
+    mode : str, default='NB'
+        估计模式: 'NB' (2-参数) 或 'BP' (3-参数)。
+
+    Returns
+    -------
+    res : dict
+        包含:
+        - 'gene': 基因名称列表
+        - 'bfreq': (n_genes,) 每个基因的全局爆发频率
+        - 'bsize': (n_genes,) 每个基因的全局爆发大小
+        - 'ksyn': (n_genes,) 全局合成速率 (仅 BP 模式)
     """
     # 1. 提取数据 (n_cells, n_genes)
     if layer in adata.layers:
