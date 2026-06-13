@@ -152,7 +152,7 @@ def reclust(
         adata.var_names = var_names
     adata.obs['library_size'] = np.asarray(adata.X.sum(axis=1)).flatten()
 
-    sc.pp.normalize_total(adata, target_sum=1e5)
+    sc.pp.normalize_total(adata, target_sum=np.median(adata.obs['library_size']))
     sc.pp.log1p(adata)
       
     sc.pp.highly_variable_genes(adata, n_top_genes=n_top_genes, flavor='seurat')

@@ -136,3 +136,4 @@ def predict(adata, model_obj, all_genes=None, n_jobs=None, batch_size=16384):
     
     print(f"--- 预测完成 ---")
     return adata
+

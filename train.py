@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import numpy as np
+import pandas as pd
 import torch
 import math
 import gc
@@ -64,12 +65,6 @@ def create_stratified_groups(x, y, n_groups):
     shuffled_groups = [np.random.permutation(g) for g in groups]
     return shuffled_groups
 
-import numpy as np
-import torch
-import math
-import gc
-from torch.optim.lr_scheduler import CosineAnnealingLR
-
 def train(
     adata, 
     model_name="BP3", 
@@ -95,7 +90,8 @@ def train(
     target_batch_size = n_genes * n_cells 
     
     if target_sum is None:
-        target_sum = np.percentile(adata.obs['library_size'], 75)
+        # target_sum = np.percentile(adata.obs['library_size'], 75)
+        target_sum = np.median(adata.obs['library_size'])
     model = sckModel(model_name, l2_lambda=l2_lambda, smooth_lambda=smooth_lambda, target_sum=target_sum)
         
     model.model = model.model.to(device)
@@ -134,8 +130,9 @@ def train(
     extractor = PointFeatureExtractor(adata)
     # 用于保存历史记录的列表
     history_list = []
+    early_stopped = False
     # --- II. 外部循环 (Super-Epoch) ---
-    while current_epoch < max_epochs:
+    while current_epoch < max_epochs and not early_stopped:
         
         # 1. --- 重新分组 ---
         try:
@@ -300,7 +297,8 @@ def train(
             model.loss_history.append(avg_step_loss)
             if current_epoch >= min_epochs and early_stopper.check_stop(avg_step_loss):
                 print(f"早停触发于总 Epoch {current_epoch+1}")
-                return model
+                early_stopped = True
+                break
                 
             scheduler.step() 
             current_epoch += 1 
