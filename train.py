@@ -13,33 +13,57 @@ from .models import sckModel
 
 # -------------------- 早停类 --------------------
 class EarlyStopper:
+    """基于滑动窗口均值的早停控制器。
+
+    监控训练损失，当损失在连续 patience 个窗口内没有显著改善
+    (improvement < min_delta) 时触发早停。
+
+    Parameters
+    ----------
+    model : nn.Module
+        被训练的 PyTorch 模型（用于保存检查点）。
+    optimizer : Optimizer
+        优化器（用于保存状态）。
+    window_size : int, default=10
+        滑动窗口大小，用于平滑损失曲线。
+    patience : int, default=20
+        连续多少个窗口无改善即触发早停。
+    min_delta : float, default=0.1
+        判断"改善"的最小损失下降阈值。
+    """
     def __init__(self, model, optimizer, window_size=10, patience=20, min_delta=0.1):
         self.window_size = window_size
         self.patience = patience
         self.min_delta = min_delta
-        self.model = model              # 需要保存的模型
-        self.optimizer = optimizer      # 可选：保存优化器状态
+        self.model = model
+        self.optimizer = optimizer
         self.loss_raw = []
-        self.window_means = []          # 历史窗口均值列表
-        self.no_improve_count = 0       # 连续无改善次数计数器
+        self.window_means = []
+        self.no_improve_count = 0
 
     def check_stop(self, current_loss):
+        """检查是否满足早停条件。
+
+        Parameters
+        ----------
+        current_loss : float
+            当前 step 的平均损失。
+
+        Returns
+        -------
+        stop : bool
+            True 表示应停止训练。
+        """
         self.loss_raw.append(current_loss)
 
-        # 窗口未填满2倍，继续等待
         if len(self.loss_raw) < self.window_size:
             return False
-        
-        # 计算当前窗口均值
-        current_mean = np.mean(self.loss_raw[-self.window_size:]) 
+
+        current_mean = np.mean(self.loss_raw[-self.window_size:])
         self.window_means.append(current_mean)
-        
-        # 检查是否有显著改善
+
         if len(self.window_means) >= 2:
-            previous_mean = self.window_means[-2]
-            improvement = previous_mean - current_mean
-            
-            # 判断是否满足早停条件
+            improvement = self.window_means[-2] - current_mean
             if improvement < self.min_delta:
                 self.no_improve_count += 1
                 if self.no_improve_count >= self.patience:
@@ -49,42 +73,111 @@ class EarlyStopper:
         return False
 
 def create_stratified_groups(x, y, n_groups):
-    """将x根据y排序、分组，每个组内随机打乱"""
-    
+    """按 y 降序排序后均分为 n_groups 组，组内随机打乱。
+
+    用于基因分层抽样：按表达普及率 (expr_cell_pcnt) 排序，
+    将高表达和低表达基因均匀分配到每个 mini-batch 中，
+    确保每个 step 都覆盖不同表达水平的基因。
+
+    Parameters
+    ----------
+    x : ndarray
+        待分组的元素数组（如基因索引）。
+    y : ndarray
+        用于排序的值（如基因表达细胞比例），降序排列。
+    n_groups : int
+        组数。
+
+    Returns
+    -------
+    groups : list of ndarray
+        分组后的数组列表，每组内部已随机打乱。
+    """
     if len(x) != len(y):
         raise ValueError("x and y must have the same length")
 
-    # 1. 排序：根据 y 降序
     sorted_idx = np.argsort(-y)
     sorted_x = x[sorted_idx]
-        
-    # 2. 分组：平均分成 n_groups 组
     groups = np.array_split(sorted_x, n_groups)
-    
-    # 3. 组内随机打乱 (确保组内顺序随机，但组间分层顺序保持)
     shuffled_groups = [np.random.permutation(g) for g in groups]
     return shuffled_groups
 
+
 def train(
-    adata, 
-    model_name="BP3", 
-    lr=3e-3, 
+    adata,
+    model_name="BP3",
+    lr=3e-3,
     target_sum=None,
-    min_nonzero_rate=0.01, 
-    l2_lambda=1e-4, 
-    smooth_lambda=1e-4, 
-    device=None, 
-    max_epochs=300, 
-    min_epochs=100, 
-    n_genes=200, 
-    n_cells=200, 
-    gpu_batch_size=4096, 
-    print_loss=False, 
-    min_delta=0.01, 
-    min_pcnt=0.02, 
-    patience=40
+    min_nonzero_rate=0.01,
+    l2_lambda=1e-4,
+    smooth_lambda=1e-4,
+    device=None,
+    max_epochs=300,
+    min_epochs=100,
+    n_genes=200,
+    n_cells=200,
+    gpu_batch_size=4096,
+    print_loss=False,
+    min_delta=0.01,
+    min_pcnt=0.02,
+    patience=40,
 ):
-    """
+    """sckinet 模型训练入口。
+
+    两层训练循环:
+    - 外层 (Super-Epoch): 每次重新对所有基因进行分层抽样分组，
+      并重新初始化学习率调度器。
+    - 内层 (Step/Mini-Epoch): 每组基因依次训练。每个 step 内:
+      1. 从当前基因组中取 n_genes 个基因
+      2. 对每个基因用 cutoff_sampling 抽取 n_cells 个细胞
+      3. 用 PointFeatureExtractor 提取 26 维特征
+      4. 计算 Beta-Poisson NLL + Jacobian 正则损失
+      5. 梯度累积更新
+
+    Parameters
+    ----------
+    adata : AnnData
+        预处理后的数据（需含 counts, neighbor_means, neighbor_indices 等）。
+    model_name : str, default="BP3"
+        模型名称，当前仅支持 "BP3"。
+    lr : float, default=3e-3
+        Adam 优化器学习率。
+    target_sum : float, optional
+        文库大小标准化的目标值。若为 None，则用 library_size 中位数。
+    min_nonzero_rate : float, default=0.01
+        每个基因在采样细胞中最低非零表达比例，低于此值则跳过该基因。
+    l2_lambda : float, default=1e-4
+        L2 正则化系数。
+    smooth_lambda : float, default=1e-4
+        Jacobian 平滑系数。
+    device : str, optional
+        训练设备 ('cuda' / 'cpu')，默认自动检测。
+    max_epochs : int, default=300
+        最大训练轮数。
+    min_epochs : int, default=100
+        最少训练轮数（早停在达到此值前不会触发）。
+    n_genes : int, default=200
+        每个 step 中采样的基因数。
+    n_cells : int, default=200
+        每个基因采样的细胞数。
+    gpu_batch_size : int, default=4096
+        GPU 前向传播的 batch size（总 batch = n_genes × n_cells，
+        当超出此大小时自动梯度累积）。
+    print_loss : bool, default=False
+        是否每 50 epoch 打印损失值。
+    min_delta : float, default=0.01
+        早停的最小损失下降阈值。
+    min_pcnt : float, default=0.02
+        基因过滤最低表达细胞比例（expr_cell_pcnt < 此值的基因不参与训练）。
+    patience : int, default=40
+        早停的耐心轮数。
+
+    Returns
+    -------
+    model : sckModel
+        训练好的模型，包含:
+        - model.model: 训练后的 BetaPoissonPredictor3
+        - model.loss_history: pd.DataFrame，包含每个 step 的损失记录
     """
     device = device if device is not None else get_device()
     target_batch_size = n_genes * n_cells 
