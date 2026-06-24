@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=64"]
-build-backend = "setuptools.backends._legacy:_Backend"
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "sckinet"
@@ -28,11 +28,11 @@ dependencies = [
     "esda",
 ]
 
+[tool.setuptools.packages.find]
+where = ["src"]
+
 [project.optional-dependencies]
 dev = [
     "pytest",
     "nbdime",
 ]
-
-[tool.setuptools.packages.find]
-include = ["sckinet*"]
