@@ -1,1 +1,14 @@
+# Python 产物
+__pycache__/
+*.pyc
+*.egg-info/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# 操作系统
+.DS_Store
+Thumbs.db
+
+# 默认忽略所有，只 force-add 需要追踪的文件
 *
