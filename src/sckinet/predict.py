@@ -8,12 +8,8 @@ import numba as nb
 from joblib import Parallel, delayed
 
 # -------------------- 1. 子进程任务函数 --------------------
-def _predict_gene_chunk_task(adata_ref, gene_indices, model_cpu, model_name, batch_size, num_threads):
+def _predict_gene_chunk_task(adata_ref, gene_indices, model_cpu, batch_size, num_threads):
     """单个进程处理一组基因的爆发参数预测。
-
-    对每个基因，遍历所有细胞，提取特征并通过模型推理得到爆发参数。
-    在推理前将模型移到 CPU，每个进程内部限制 Numba 线程数以避免
-    资源竞争。
 
     Parameters
     ----------
@@ -23,8 +19,6 @@ def _predict_gene_chunk_task(adata_ref, gene_indices, model_cpu, model_name, bat
         当前进程负责的基因索引列表。
     model_cpu : nn.Module
         已移到 CPU 的预测模型 (eval mode)。
-    model_name : str
-        模型名称 ("BP3" / "NB2" / "ZNB2")。
     batch_size : int
         每批处理的细胞数。
     num_threads : int
@@ -35,9 +29,9 @@ def _predict_gene_chunk_task(adata_ref, gene_indices, model_cpu, model_name, bat
     chunk_results : list of dict
         每个元素对应一个基因的预测结果，包含:
         - gene_idx: 基因索引
-        - bfreq: (n_cells,) burst frequency
-        - bsize: (n_cells,) burst size
-        - ksyn: (n_cells,) 合成速率 (仅 BP3)
+        - kon: (n_cells,) promoter activation rate
+        - koff: (n_cells,) promoter inactivation rate
+        - ksyn: (n_cells,) synthesis rate
     """
     # 按照设定的逻辑显式限制 Numba 线程数
     nb.set_num_threads(num_threads)
@@ -51,52 +45,24 @@ def _predict_gene_chunk_task(adata_ref, gene_indices, model_cpu, model_name, bat
 
     with torch.no_grad():
         for g_idx in gene_indices:
-            bfreq_g = np.zeros(n_cells, dtype=np.float32) - 1
-            bsize_g = np.zeros(n_cells, dtype=np.float32) - 1
-            ksyn_g = None
-            pi_g = None
-            if model_name == "BP3":
-                ksyn_g = np.zeros(n_cells, dtype=np.float32) - 1
-            if model_name == "ZNB2":
-                pi_g = np.zeros(n_cells, dtype=np.float32) - 1
+            kon_g = np.zeros(n_cells, dtype=np.float32) - 1
+            koff_g = np.zeros(n_cells, dtype=np.float32) - 1
+            ksyn_g = np.zeros(n_cells, dtype=np.float32) - 1
 
-            # 分批处理细胞
             for start in range(0, n_cells, batch_size):
                 end = min(start + batch_size, n_cells)
                 curr_batch = np.arange(start, end)
-                
-                # 1. 提取特征 (此时 Numba 使用 num_threads 个核心)
                 feat_t = extractor.extract(curr_batch, np.full(len(curr_batch), g_idx))
-                
-                # 2. 推理 (CPU)
                 outputs = model_cpu(feat_t)
-                
-                x1 = outputs[:,0].numpy()
-                x2 = outputs[:,1].numpy()
-                
-                if model_name == "BP3":
-                    x3 = outputs[:,2].numpy()
-                    x1 = np.exp(x1)
-                    x2 = np.exp(x2)
-                    x3 = np.exp(x3)
-                    bfreq_g[start:end] = x1
-                    bsize_g[start:end] = x3 / x2
-                    ksyn_g[start:end] = x3
-                elif model_name == "NB2" or model_name == "ZNB2":
-                    bfreq_g[start:end] = x1
-                    bsize_g[start:end] = x2
-                    if model_name == "ZNB2":
-                        pi = outputs[2].numpy()
-                        pi_g[start:end] = pi
-                else:
-                    raise ValueError(f"Unknown model_name: {model_name}")
-            
-            res = {"gene_idx": g_idx, "bfreq": bfreq_g, "bsize": bsize_g}
-            if ksyn_g is not None:
-                res["ksyn"] = ksyn_g
-            if pi_g is not None:
-                res["pi"] = pi_g
-            chunk_results.append(res)
+
+                x1 = np.exp(outputs[:,0].numpy())
+                x2 = np.exp(outputs[:,1].numpy())
+                x3 = np.exp(outputs[:,2].numpy())
+                kon_g[start:end] = x1
+                koff_g[start:end] = x2
+                ksyn_g[start:end] = x3
+
+            chunk_results.append({"gene_idx": g_idx, "kon": kon_g, "koff": koff_g, "ksyn": ksyn_g})
             
     return chunk_results
 
@@ -126,9 +92,12 @@ def predict(adata, model_obj, all_genes=None, n_jobs=None, batch_size=16384):
     -------
     adata : AnnData
         增加了爆发参数层的 adata:
-        - adata.layers['BP3_bfreq']: burst frequency
-        - adata.layers['BP3_bsize']: burst size
-        - adata.layers['BP3_ksyn']: synthesis rate (仅 BP3)
+        - adata.layers['kon']: promoter activation rate (BP3)
+        - adata.layers['koff']: promoter inactivation rate (BP3)
+        - adata.layers['ksyn']: synthesis rate (BP3)
+
+        burst frequency = (kon * koff) / (kon + koff)  (严格定义)
+        burst size = ksyn / koff
     """
     total_cores = os.cpu_count() or 1
     n_cells = adata.n_obs
@@ -156,24 +125,17 @@ def predict(adata, model_obj, all_genes=None, n_jobs=None, batch_size=16384):
 
     results_nested = Parallel(n_jobs=n_jobs, backend="loky")(
         delayed(_predict_gene_chunk_task)(
-            adata, chunk, model_cpu, model_obj.name, batch_size, threads_per_gene
+            adata, chunk, model_cpu, batch_size, threads_per_gene
         ) for chunk in gene_chunks
     )
 
     flat_results = [item for sublist in results_nested for item in sublist]
 
-    prefix = model_obj.name + "_"
-    param_keys = ["bfreq", "bsize"]
-    if "ksyn" in flat_results[0]:
-        param_keys.append("ksyn")
-    if "pi" in flat_results[0]:
-        param_keys.append("pi")
-
-    for key in param_keys:
+    for key in ["kon", "koff", "ksyn"]:
         full_mat = np.zeros((adata.n_obs, adata.n_vars), dtype=np.float32) - 1
         for r in flat_results:
             full_mat[:, r["gene_idx"]] = r[key]
-        adata.layers[prefix + key] = full_mat
+        adata.layers[key] = full_mat
 
     print(f"--- 预测完成 ---")
     return adata

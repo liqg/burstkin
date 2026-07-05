@@ -260,7 +260,7 @@ class BetaPoissonPredictor3(nn.Module):
         return torch.stack([log_kon, log_koff, log_ksyn], dim=1)
 
 class BetaPoissonNLLLoss3(nn.Module):
-    r”””BP3 模型损失函数：负对数似然 + L2 正则 + Jacobian 平滑。
+    r"""BP3 模型损失函数：负对数似然 + L2 正则 + Jacobian 平滑。
 
     损失函数由三部分组成：
 
@@ -275,7 +275,7 @@ class BetaPoissonNLLLoss3(nn.Module):
     (3) Jacobian 平滑 (核心创新)：
         ℓ_jacob = λ_smooth · Σ_{p∈{kon,koff,ksyn}} mean( ||∇_x log(p)||² )
     该惩罚项约束模型输出对输入特征的梯度，防止预测参数在特征空间中
-    剧烈变化，消除训练中常见的”回钩”现象。
+    剧烈变化，消除训练中常见的"回钩"现象。
 
     总损失：
         ℓ_total = ℓ_nll + ℓ_l2 + ℓ_jacob
@@ -289,7 +289,7 @@ class BetaPoissonNLLLoss3(nn.Module):
     target_sum : float, default=1e4
         文库大小标准化的目标总和 (target_sum)。用于校正不同细胞间的
         测序深度差异: λ_eff = ksyn · (lib_size / target_sum)。
-    “””
+    """
     def __init__(self, l2_lambda=1e-4, smooth_lambda=1e-4, target_sum=1e4):
         super().__init__()
         self.integrator = BetaPoissonIntegratorQuad()
@@ -298,7 +298,7 @@ class BetaPoissonNLLLoss3(nn.Module):
         self.target_sum = target_sum
 
     def forward(self, model, x_input, x_obs, library_size):
-        r”””计算 BP3 损失。
+        r"""计算 BP3 损失。
 
         Parameters
         ----------
@@ -317,7 +317,7 @@ class BetaPoissonNLLLoss3(nn.Module):
             标量损失值 (用于反向传播)。
         loss_dict : dict
             包含各分量用于监控: 'total', 'nll', 'l2', 'smooth'。
-        “””
+        """
         # 1. 开启输入梯度追踪 → 计算 Jacobian
         x_input.requires_grad_(True)
 
@@ -327,10 +327,10 @@ class BetaPoissonNLLLoss3(nn.Module):
 
         # --- Jacobian 正则化 ---
         def calc_jacobian_norm(output, inputs):
-            “””计算 ||∇_inputs output||² 的 batch 均值。
+            """计算 ||∇_inputs output||² 的 batch 均值。
 
             即每个样本在特征空间上的梯度范数平方的平均值。
-            “””
+            """
             grads = torch.autograd.grad(
                 outputs=output.sum(),
                 inputs=inputs,
@@ -357,10 +357,10 @@ class BetaPoissonNLLLoss3(nn.Module):
         # 5. 总损失
         total_loss = nll_loss + l2_loss + smooth_loss
         loss_dict = {
-            “total”: total_loss,
-            “nll”: nll_loss,
-            “l2”: l2_loss,
-            “smooth”: smooth_loss,
+            "total": total_loss,
+            "nll": nll_loss,
+            "l2": l2_loss,
+            "smooth": smooth_loss,
         }
 
         return total_loss, loss_dict
@@ -370,18 +370,16 @@ class sckModel:
     """sckinet 模型高层封装。
 
     统一管理预测器 (Predictor) 和损失函数 (Loss)，提供一致的训练/推理接口。
-    目前支持 BP3 (Beta-Poisson 3-参数) 模型。
+    使用 BP3 (Beta-Poisson 3-参数) 模型。
 
     Usage
     -----
-    >>> model = sckModel("BP3", input_dim=26)
+    >>> model = sckModel(input_dim=26)
     >>> model.model     # PyTorch nn.Module → BetaPoissonPredictor3
     >>> model.loss_fn   # Loss function → BetaPoissonNLLLoss3
 
     Parameters
     ----------
-    name : str
-        模型名称，当前仅支持 "BP3"。
     input_dim : int, default=26
         输入特征维度（对应 26 维局部邻域特征）。
     hidden_dim : int, default=32
@@ -393,31 +391,24 @@ class sckModel:
     smooth_lambda : float, default=1e-4
         Jacobian 平滑系数。
     """
-    def __init__(self, name: str, input_dim: int = 26, hidden_dim: int = 32, target_sum: float = 1e4,
+    def __init__(self, input_dim: int = 26, hidden_dim: int = 32, target_sum: float = 1e4,
                  l2_lambda: float = 1e-4, smooth_lambda: float = 1e-4):
-        self.name = name
         self.input_dim = input_dim
         self.hidden_dim = hidden_dim
         self.l2_lambda = l2_lambda
         self.smooth_lambda = smooth_lambda
         self.target_sum = target_sum
         self.loss_history = []    # 训练损失历史 (list, 训练结束后转为 pd.DataFrame)
-        self.model = None         # PyTorch 预测器 (BetaPoissonPredictor3)
-        self.loss_fn = None       # 损失函数 (BetaPoissonNLLLoss3)
-
-        if self.name == "BP3":
-            self.model = BetaPoissonPredictor3(input_dim, hidden_dim)
-            self.loss_fn = BetaPoissonNLLLoss3(
-                l2_lambda=self.l2_lambda,
-                target_sum=self.target_sum,
-                smooth_lambda=smooth_lambda,
-            )
-        else:
-            raise ValueError(f"不支持的模型名称: {self.name}（当前仅支持 'BP3'）")
+        self.model = BetaPoissonPredictor3(input_dim, hidden_dim)
+        self.loss_fn = BetaPoissonNLLLoss3(
+            l2_lambda=self.l2_lambda,
+            target_sum=self.target_sum,
+            smooth_lambda=smooth_lambda,
+        )
 
     def __repr__(self):
         return (
-            f"sckModel(name='{self.name}', "
+            f"sckModel(BP3, "
             f"l2_lambda={self.l2_lambda}, "
             f"smooth_lambda={self.smooth_lambda}, "
             f"target_sum={self.target_sum}, "

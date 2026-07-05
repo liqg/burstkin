@@ -105,7 +105,6 @@ def create_stratified_groups(x, y, n_groups):
 
 def train(
     adata,
-    model_name="BP3",
     lr=3e-3,
     target_sum=None,
     min_nonzero_rate=0.01,
@@ -138,8 +137,6 @@ def train(
     ----------
     adata : AnnData
         预处理后的数据（需含 counts, neighbor_means, neighbor_indices 等）。
-    model_name : str, default="BP3"
-        模型名称，当前仅支持 "BP3"。
     lr : float, default=3e-3
         Adam 优化器学习率。
     target_sum : float, optional
@@ -185,7 +182,7 @@ def train(
     if target_sum is None:
         # target_sum = np.percentile(adata.obs['library_size'], 75)
         target_sum = np.median(adata.obs['library_size'])
-    model = sckModel(model_name, l2_lambda=l2_lambda, smooth_lambda=smooth_lambda, target_sum=target_sum)
+    model = sckModel(l2_lambda=l2_lambda, smooth_lambda=smooth_lambda, target_sum=target_sum)
         
     model.model = model.model.to(device)
     optimizer = torch.optim.Adam(model.model.parameters(), lr=lr, weight_decay=1e-4)
@@ -399,5 +396,5 @@ def train(
         super_epoch += 1 
 
     model.loss_history = pd.DataFrame(history_list)
-    print(f"\n训练完成。已达到最大 Epochs {max_epochs}。模型 {model_name} 已返回。")
+    print(f"\n训练完成。已达到最大 Epochs {max_epochs}。")
     return model

@@ -90,7 +90,7 @@ class PointFeatureExtractor:
 def _extract_point_features_core(expr_matrix, neighbor_indices, neighbor_distances,
                                  batch_cells, batch_genes, sigma,
                                  library_size_logz, gene_expr_pcnt, quantiles):
-    “””Numba 加速的 26 维特征提取核心函数。
+    """Numba 加速的 26 维特征提取核心函数。
 
     对每个样本 (c_idx, g_idx):
     1. 获取该细胞在目标基因上的 KNN 邻域表达向量
@@ -123,7 +123,7 @@ def _extract_point_features_core(expr_matrix, neighbor_indices, neighbor_distanc
     -------
     features : ndarray, shape (N, 26)
         特征矩阵。
-    “””
+    """
     n_samples = len(batch_cells)
     n_features = 26
     features = np.zeros((n_samples, n_features))

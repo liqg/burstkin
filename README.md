@@ -20,9 +20,13 @@ model = sckinet.train(adata, model_name="BP3")
 adata = sckinet.predict(adata, model)
 
 # Results in adata.layers
-# adata.layers['BP3_bfreq'] — burst frequency (kon)
-# adata.layers['BP3_bsize'] — burst size
-# adata.layers['BP3_ksyn']  — synthesis rate
+# adata.layers['kon']  — promoter activation rate
+# adata.layers['koff'] — promoter inactivation rate
+# adata.layers['ksyn'] — synthesis rate
+
+# Convenience definitions (compute from raw parameters):
+# burst frequency = (kon * koff) / (kon + koff)
+# burst size = ksyn / koff
 ```
 
 ## Model
