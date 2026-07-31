@@ -16,6 +16,7 @@
     simulate 从爆发参数模拟 scRNA-seq 数据
     spatial  空间自相关分析 (Moran's I)
     debulk   伪 bulk 模拟与反卷积 (实验性)
+    velocity 爆发速度推断与 scVelo 集成 (moments/stream/overlap)
 """
 
 __version__ = "0.1.0"
@@ -26,3 +27,4 @@ from .train import train
 from .predict import predict
 from .simulate import simulate_nb2, simulate_bp3
 from .spatial import calculate_moran_i
+from .velocity import compute_burst_velocity, velocity_coherence

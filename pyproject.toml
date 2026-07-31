@@ -26,6 +26,7 @@ dependencies = [
     "scikit-learn",
     "libpysal",
     "esda",
+    "scvelo>=0.3",
 ]
 
 [tool.setuptools.packages.find]
