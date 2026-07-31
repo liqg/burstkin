@@ -102,7 +102,7 @@ def predict(adata, model_obj, all_genes=None, n_jobs=None, batch_size=16384):
     total_cores = os.cpu_count() or 1
     n_cells = adata.n_obs
 
-    threads_per_gene = max(1, min(10, math.ceil(n_cells / 1000)))
+    threads_per_gene = max(1, min(8, math.ceil(n_cells / 1000)))
     if n_jobs is None:
         n_jobs = max(1, total_cores // threads_per_gene)
 
