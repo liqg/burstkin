@@ -120,6 +120,7 @@ def train(
     min_delta=0.01,
     min_pcnt=0.02,
     patience=40,
+    dropout_rate=0,
 ):
     """sckinet 模型训练入口。
 
@@ -147,6 +148,11 @@ def train(
         L2 正则化系数。
     smooth_lambda : float, default=1e-4
         Jacobian 平滑系数。
+    dropout_rate : {0, None, float}, default=0
+        技术性 dropout (zero-inflation) 处理:
+        - 0        : 禁用 (标准 BP3)；
+        - None     : 自动学习全局 dropout 函数 π = sigmoid(w0+w1·log(lib)+w2·log(μ))；
+        - 其他 (0,1): 用固定 dropout 概率。
     device : str, optional
         训练设备 ('cuda' / 'cpu')，默认自动检测。
     max_epochs : int, default=300
@@ -182,7 +188,8 @@ def train(
     if target_sum is None:
         # target_sum = np.percentile(adata.obs['library_size'], 75)
         target_sum = np.median(adata.obs['library_size'])
-    model = sckModel(l2_lambda=l2_lambda, smooth_lambda=smooth_lambda, target_sum=target_sum)
+    model = sckModel(l2_lambda=l2_lambda, smooth_lambda=smooth_lambda, target_sum=target_sum,
+                     dropout_rate=dropout_rate)
         
     model.model = model.model.to(device)
     optimizer = torch.optim.Adam(model.model.parameters(), lr=lr, weight_decay=1e-4)

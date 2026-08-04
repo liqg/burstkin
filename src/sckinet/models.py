@@ -219,6 +219,9 @@ class BetaPoissonPredictor3(nn.Module):
             nn.Linear(hidden_dim, 3)  # 输出: logit(pon), log(kon), log(ksyn)
         )
         self._init_weights()
+        # 全局 dropout 函数权重 [w0, w1, w2]（仅 dropout_rate=None 自动学习时使用）
+        # π = sigmoid(w0 + w1·log(library_size) + w2·log(μ))
+        self.dropout_w = nn.Parameter(torch.zeros(3))
 
     def _init_weights(self):
         """参数初始化：输出层用小方差 Normal + 合理偏置，隐藏层用 Xavier。"""
@@ -290,12 +293,14 @@ class BetaPoissonNLLLoss3(nn.Module):
         文库大小标准化的目标总和 (target_sum)。用于校正不同细胞间的
         测序深度差异: λ_eff = ksyn · (lib_size / target_sum)。
     """
-    def __init__(self, l2_lambda=1e-4, smooth_lambda=1e-4, target_sum=1e4):
+    def __init__(self, l2_lambda=1e-4, smooth_lambda=1e-4, target_sum=1e4, dropout_rate=0):
         super().__init__()
         self.integrator = BetaPoissonIntegratorQuad()
         self.l2_lambda = l2_lambda
         self.smooth_lambda = smooth_lambda
         self.target_sum = target_sum
+        # dropout 模式: 0=禁用(标准BP3) | None=自动学习 π(lib,μ) | (0,1)内固定 π
+        self.dropout_rate = dropout_rate
 
     def forward(self, model, x_input, x_obs, library_size):
         r"""计算 BP3 损失。
@@ -349,6 +354,26 @@ class BetaPoissonNLLLoss3(nn.Module):
         lambda_eff = ksyn * (library_size / self.target_sum)
 
         prob = self.integrator(kon, koff, lambda_eff, x_obs)
+
+        # --- dropout (zero-inflation): 分离技术性丢失 ---
+        # P(X=0) = π + (1−π)·P_BP(0) ;  P(X=x) = (1−π)·P_BP(x)  (x≥1)
+        # dropout_rate: 0=禁用 | None=自动学习 | (0,1)固定。None != 0 → 均视为开启。
+        dropout_on = (self.dropout_rate != 0)
+        if dropout_on:
+            prob0 = self.integrator(kon, koff, lambda_eff, torch.zeros_like(x_obs))
+            if self.dropout_rate is None:
+                # 自动学习: π = sigmoid(w0 + w1·log(lib) + w2·log(μ))，w 全局共享 → 可辨识
+                pon = kon / (kon + koff + 1e-10)
+                mu = lambda_eff * pon                          # 期望计数
+                logit_pi = (model.dropout_w[0]
+                            + model.dropout_w[1] * torch.log(library_size + 1.0)
+                            + model.dropout_w[2] * torch.log(mu + 1e-6))
+                pi = torch.sigmoid(logit_pi)
+                j_loss = j_loss + calc_jacobian_norm(logit_pi, x_input)
+            else:
+                pi = torch.full_like(x_obs, float(self.dropout_rate))
+            prob = torch.where(x_obs == 0, pi + (1 - pi) * prob0, (1 - pi) * prob)
+
         nll_loss = -torch.log(torch.clamp(prob, 1e-8, 1.0)).mean()
 
         # 4. L2 正则
@@ -392,18 +417,20 @@ class sckModel:
         Jacobian 平滑系数。
     """
     def __init__(self, input_dim: int = 26, hidden_dim: int = 32, target_sum: float = 1e4,
-                 l2_lambda: float = 1e-4, smooth_lambda: float = 1e-4):
+                 l2_lambda: float = 1e-4, smooth_lambda: float = 1e-4, dropout_rate=0):
         self.input_dim = input_dim
         self.hidden_dim = hidden_dim
         self.l2_lambda = l2_lambda
         self.smooth_lambda = smooth_lambda
         self.target_sum = target_sum
+        self.dropout_rate = dropout_rate
         self.loss_history = []    # 训练损失历史 (list, 训练结束后转为 pd.DataFrame)
         self.model = BetaPoissonPredictor3(input_dim, hidden_dim)
         self.loss_fn = BetaPoissonNLLLoss3(
             l2_lambda=self.l2_lambda,
             target_sum=self.target_sum,
             smooth_lambda=smooth_lambda,
+            dropout_rate=dropout_rate,
         )
 
     def __repr__(self):

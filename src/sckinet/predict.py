@@ -137,6 +137,22 @@ def predict(adata, model_obj, all_genes=None, n_jobs=None, batch_size=16384):
             full_mat[:, r["gene_idx"]] = r[key]
         adata.layers[key] = full_mat
 
+    # 若启用 dropout，输出 dropout 概率层（供下游报告/校正）
+    dr = getattr(model_obj, "dropout_rate", 0)
+    if dr != 0:
+        kon_l = np.asarray(adata.layers["kon"], dtype=np.float32)
+        koff_l = np.asarray(adata.layers["koff"], dtype=np.float32)
+        ksyn_l = np.asarray(adata.layers["ksyn"], dtype=np.float32)
+        lib = np.asarray(adata.obs["library_size"], dtype=np.float32)[:, None]
+        mu = ksyn_l * (lib / model_obj.target_sum) * kon_l / (kon_l + koff_l + 1e-10)
+        if dr is None:
+            w = model_obj.model.dropout_w.detach().cpu().numpy()
+            logit_pi = w[0] + w[1] * np.log(lib + 1.0) + w[2] * np.log(mu + 1e-6)
+            pi = 1.0 / (1.0 + np.exp(-logit_pi))
+        else:
+            pi = np.full_like(mu, float(dr))
+        adata.layers["dropout"] = pi.astype(np.float32)
+
     print(f"--- 预测完成 ---")
     return adata
 
