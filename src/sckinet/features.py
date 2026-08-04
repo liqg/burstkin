@@ -4,7 +4,7 @@ import torch
 from numba import njit, prange
 
 class PointFeatureExtractor:
-    """点级别特征提取器：从 KNN 邻域计算 26 维特征向量。
+    """点级别特征提取器：从 KNN 邻域计算 25 维特征向量。
 
     对于给定的 (细胞, 基因) 对，提取其 KNN 邻域内该基因的表达分布特征。
     特征向量由以下部分组成：
@@ -19,7 +19,6 @@ class PointFeatureExtractor:
      13    1    距离加权表达标准差
      14-23 10   距离加权表达分位数 [0.1, 0.2, ..., 1.0]
      24    1    细胞文库大小的 z-score [log(lib_size)]
-     25    1    基因表达普及率 (表达该基因的细胞比例)
     ===== ===== ====================================================
 
     设计思路：
@@ -27,8 +26,6 @@ class PointFeatureExtractor:
     - 距离加权统计 (12-23): 赋予空间更近的邻居更高权重
       (Gaussian kernel, sigma 控制衰减速度)
     - 文库大小 (24): 校正不同细胞间测序深度差异的 confounder
-    - 基因普及率 (25): 反映基因的普遍表达水平，辅助区分
-      普遍低表达 vs 异质性表达
 
     Parameters
     ----------
@@ -38,7 +35,6 @@ class PointFeatureExtractor:
         - adata.uns['neighbor_indices']: KNN 邻居索引 (n_cells, n_neighbors)
         - adata.uns['neighbor_distances']: KNN 邻居距离
         - adata.obs['library_size_logz']: 文库大小的 z-score
-        - adata.var['expr_cell_pcnt']: 每个基因的表达细胞比例
     sigma : float, default=1.0
         距离加权的 Gaussian 核带宽。sigma 越大，远处邻居的权重衰减越慢。
     """
@@ -51,7 +47,6 @@ class PointFeatureExtractor:
         self.neighbor_indices = adata.uns['neighbor_indices']
         self.neighbor_distances = adata.uns['neighbor_distances']
         self.library_size_logz = adata.obs['library_size_logz'].values
-        self.gene_expr_pcnt = adata.var['expr_cell_pcnt'].values
 
         self.sigma = sigma
         self.quantiles = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0])
@@ -68,7 +63,7 @@ class PointFeatureExtractor:
 
         Returns
         -------
-        features : Tensor, shape (N, 26)
+        features : Tensor, shape (N, 25)
             特征矩阵，由 Numba 加速计算。
         """
         features = _extract_point_features_core(
@@ -79,7 +74,6 @@ class PointFeatureExtractor:
             batch_genes,
             self.sigma,
             self.library_size_logz,
-            self.gene_expr_pcnt,
             self.quantiles
         )
         return torch.from_numpy(features).float()
@@ -89,14 +83,14 @@ class PointFeatureExtractor:
 @njit(parallel=True)
 def _extract_point_features_core(expr_matrix, neighbor_indices, neighbor_distances,
                                  batch_cells, batch_genes, sigma,
-                                 library_size_logz, gene_expr_pcnt, quantiles):
-    """Numba 加速的 26 维特征提取核心函数。
+                                 library_size_logz, quantiles):
+    """Numba 加速的 25 维特征提取核心函数。
 
     对每个样本 (c_idx, g_idx):
     1. 获取该细胞在目标基因上的 KNN 邻域表达向量
     2. 用 Gaussian 距离核计算权重
     3. 计算: 均值、标准差、分位数、加权均值、加权标准差、加权分位数
-    4. 拼接文库大小 z-score 和基因普及率
+    4. 拼接文库大小 z-score
 
     Parameters
     ----------
@@ -114,18 +108,16 @@ def _extract_point_features_core(expr_matrix, neighbor_indices, neighbor_distanc
         Gaussian 核带宽。
     library_size_logz : ndarray, shape (n_cells,)
         文库大小的 z-score。
-    gene_expr_pcnt : ndarray, shape (n_genes,)
-        每个基因的表达细胞比例。
     quantiles : ndarray, shape (10,)
         分位数断点 [0.1, ..., 1.0]。
 
     Returns
     -------
-    features : ndarray, shape (N, 26)
+    features : ndarray, shape (N, 25)
         特征矩阵。
     """
     n_samples = len(batch_cells)
-    n_features = 26
+    n_features = 25
     features = np.zeros((n_samples, n_features))
 
     sigma_sq = sigma ** 2
@@ -172,7 +164,7 @@ def _extract_point_features_core(expr_matrix, neighbor_indices, neighbor_distanc
         w_std = np.sqrt(np.sum(weights * (sample_expr - w_avg) ** 2))
         w_q_vals = _get_weighted_quantiles(sample_expr, weights, quantiles)
 
-        # 拼接 26 维特征向量
+        # 拼接 25 维特征向量 (已去除全局基因普及率 gene_expr_pcnt)
         features[i, 0] = np.log1p(m_counts)          # 计数均值 (log1p)
         features[i, 1] = np.log1p(s_counts)           # 计数标准差 (log1p)
         features[i, 2:12] = q_vals                    # 10个分位数
@@ -180,7 +172,6 @@ def _extract_point_features_core(expr_matrix, neighbor_indices, neighbor_distanc
         features[i, 13] = w_std                       # 加权标准差
         features[i, 14:24] = w_q_vals                 # 10个加权分位数
         features[i, 24] = library_size_logz[c_idx]   # 文库大小 z-score
-        features[i, 25] = gene_expr_pcnt[g_idx]      # 基因普及率
 
     return features
 
