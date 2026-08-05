@@ -182,11 +182,11 @@ class BetaPoissonIntegratorMC(nn.Module):
 class BetaPoissonPredictor3(nn.Module):
     r"""BP3 爆发参数预测器 (神经网络)。
 
-    从 25 维局部邻域特征映射到三个爆发动力学参数:
+    从 26 维局部邻域特征映射到三个爆发动力学参数:
         kon (burst frequency), koff (off-rate), ksyn (synthesis rate)
 
     网络架构:
-        Linear(25, 32) → Softplus → Linear(32, 32) → Softplus →
+        Linear(26, 32) → Softplus → Linear(32, 32) → Softplus →
         Linear(32, 32) → Linear(32, 3)
 
     输出层 3 个神经元分别对应:
@@ -203,8 +203,8 @@ class BetaPoissonPredictor3(nn.Module):
 
     Parameters
     ----------
-    input_dim : int, default=25
-        输入特征维度（对应 PointFeatureExtractor 的 25 维输出）。
+    input_dim : int, default=26
+        输入特征维度（对应 PointFeatureExtractor 的 26 维输出）。
     hidden_dim : int, default=32
         隐藏层维度。
     """
@@ -399,14 +399,14 @@ class sckModel:
 
     Usage
     -----
-    >>> model = sckModel(input_dim=25)
+    >>> model = sckModel(input_dim=26)
     >>> model.model     # PyTorch nn.Module → BetaPoissonPredictor3
     >>> model.loss_fn   # Loss function → BetaPoissonNLLLoss3
 
     Parameters
     ----------
-    input_dim : int, default=25
-        输入特征维度（对应 25 维局部邻域特征）。
+    input_dim : int, default=26
+        输入特征维度（对应 26 维局部邻域特征）。
     hidden_dim : int, default=32
         预测器隐藏层维度。
     target_sum : float, default=1e4
@@ -416,7 +416,7 @@ class sckModel:
     smooth_lambda : float, default=1e-4
         Jacobian 平滑系数。
     """
-    def __init__(self, input_dim: int = 25, hidden_dim: int = 32, target_sum: float = 1e4,
+    def __init__(self, input_dim: int = 26, hidden_dim: int = 32, target_sum: float = 1e4,
                  l2_lambda: float = 1e-4, smooth_lambda: float = 1e-4, dropout_rate=0):
         self.input_dim = input_dim
         self.hidden_dim = hidden_dim

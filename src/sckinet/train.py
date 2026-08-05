@@ -130,7 +130,7 @@ def train(
     - 内层 (Step/Mini-Epoch): 每组基因依次训练。每个 step 内:
       1. 从当前基因组中取 n_genes 个基因
       2. 对每个基因用 cutoff_sampling 抽取 n_cells 个细胞
-      3. 用 PointFeatureExtractor 提取 25 维特征
+      3. 用 PointFeatureExtractor 提取 26 维特征
       4. 计算 Beta-Poisson NLL + Jacobian 正则损失
       5. 梯度累积更新
 
