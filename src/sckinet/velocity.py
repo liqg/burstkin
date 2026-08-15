@@ -104,8 +104,8 @@ def _run_moments(adata, n_pcs, n_neighbors):
         sc.tl.pca(adata, n_comps=n_pcs)
         sc.pp.neighbors(adata, n_neighbors=n_neighbors, n_pcs=n_pcs)
     scv.pp.moments(adata, n_pcs=n_pcs, n_neighbors=n_neighbors)
-    uns_s = _as_dense(adata.layers["Mu"]).astype(np.float64)   # 平滑 unspliced
-    spl_s = _as_dense(adata.layers["Ms"]).astype(np.float64)   # 平滑 spliced
+    uns_s = _as_dense(adata.layers["Mu"]).astype(np.float32)   # 平滑 unspliced
+    spl_s = _as_dense(adata.layers["Ms"]).astype(np.float32)   # 平滑 spliced
     adata.layers["spliced"] = orig_s
     adata.layers["unspliced"] = orig_u
     return uns_s, spl_s
@@ -184,9 +184,9 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
     # 1) 共享 HVG
     shared_hvg, _ = _build_shared_hvg(adata, n_top_genes, hvg_min_shared_counts)
 
-    # 2) raw 检出门 (必须在 moments 前, 用原始计数)
-    uns_raw = _as_dense(adata.layers["unspliced"]).astype(np.float64)
-    spl_raw = _as_dense(adata.layers["spliced"]).astype(np.float64)
+    # 2) raw 检出门 (必须在 moments 前, 用原始计数; float32 足够, 降低大基因数内存)
+    uns_raw = _as_dense(adata.layers["unspliced"]).astype(np.float32)
+    spl_raw = _as_dense(adata.layers["spliced"]).astype(np.float32)
     det_u = (uns_raw > 0).any(axis=0)
     det_s = (spl_raw > 0).any(axis=0)
 
