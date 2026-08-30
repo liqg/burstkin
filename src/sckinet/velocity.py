@@ -125,12 +125,26 @@ def _coherence_from(vb, adata):
     return float(np.mean((zn * zsn).sum(1)))
 
 
+def _smooth_velocity_field(v, adata, w=0.5):
+    """V2 速度场平滑：v_s = w·v + (1-w)·kNN 邻域均值（基因空间, connectivities 加权）。
+
+    去涡流主药（见 burst-velocity-denoise）：杀亚邻域尺度逐基因残差符号翻转（涡流
+    直接来源），不动宏观方向。v 为 (n_obs, n_vars) 稠密速度场；返回同形状 float32。
+    """
+    conn = adata.obsp["connectivities"].tocsr()
+    deg = np.asarray(conn.sum(1)).ravel()
+    deg[deg == 0] = 1.0
+    nbr_mean = conn @ v / deg[:, None]
+    return (w * v + (1 - w) * nbr_mean).astype(np.float32)
+
+
 # -------------------- 2. 爆发速度计算 --------------------
 
 def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unspliced",
                            n_neighbors=30, n_pcs=30, min_ratio_g=0.002, min_r2=0.01,
                            min_gamma=0.01, max_genes=700, exclude_ribosomal=True,
-                           n_top_genes=2000, hvg_min_shared_counts=20, verbose=True):
+                           n_top_genes=2000, hvg_min_shared_counts=20,
+                           field_smooth_w=0.5, verbose=True):
     """计算逐细胞-基因爆发速度并选择 velocity genes。
 
     依据 BP3 期望 ne = ksyn·pon·(lib/ts)·ratio_g 与 Beta-Poisson 方差
@@ -165,6 +179,9 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
         是否排除核糖体基因 (RPS/RPL/MRPS/MRPL)。
     n_top_genes, hvg_min_shared_counts : int
         scVelo 共享 HVG 参数。
+    field_smooth_w : float
+        V2 速度场平滑权重（0 关闭；0.5 默认：v_s=0.5·v+0.5·kNN 邻域均值，
+        基因空间 connectivities 加权）。去涡流主药，杀亚邻域残差符号翻转。
     verbose : bool
 
     Returns
@@ -233,10 +250,12 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
         mask_v[_keep] = True
         gvs[~mask_v] = -1.0
 
-    # 7) 写出
+    # 7) 写出（写入前可选 V2 场平滑：对速度场做基因空间 kNN 混合）
     vh = np.nan_to_num(v_burst[:, mask_v], nan=0.0)
     v_full = np.zeros((adata.n_obs, adata.n_vars), dtype=np.float32)
     v_full[:, mask_v] = vh
+    if field_smooth_w > 0:
+        v_full = _smooth_velocity_field(v_full, adata, w=field_smooth_w)
     adata.layers["velocity"] = v_full
     adata.var["velocity_genes"] = mask_v
     adata.var["velocity_r2"] = r2_g
@@ -248,15 +267,15 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
         adata.obs["velocity"] = np.nan
         print("  WARNING: no velocity genes selected — loosen thresholds or check inputs")
         return adata
-    vc = np.nanmean(v_burst[:, mask_v], axis=1)
+    vc = np.nanmean(v_full[:, mask_v], axis=1)   # 用平滑后场（与写入层一致）
     adata.obs["velocity"] = vc
 
     if verbose:
-        coh = _coherence_from(v_burst[:, mask_v], adata)
+        coh = _coherence_from(v_full[:, mask_v], adata)
         print(f"burst velocity genes: {mask_v.sum()}  v>0: {(vc > 0).mean() * 100:.0f}%")
         print(f"  r2_g>{min_r2}: {(r2_g > min_r2).sum()}  "
               f"gamma_g>{min_gamma}: {(gamma_g > min_gamma).sum()}")
-        print(f"  coherence: {coh:.4f} (scVelo reference ~0.71)")
+        print(f"  coherence: {coh:.4f} (field_smooth_w={field_smooth_w}, scVelo reference ~0.71)")
     return adata
 
 
