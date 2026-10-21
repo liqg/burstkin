@@ -5,8 +5,7 @@ library(Seurat)
 library(magrittr)
 library(ggplot2)
 library(reticulate)
-use_python("/usr/bin/python3")
-# 定义 Python 读取函数
+# Define Python reading functions
 py_run_string("
 import anndata
 import torch
@@ -29,25 +28,25 @@ adata_to_sdata = function(adata, layers=c()) {
     
     sdata <- CreateSeuratObject(
         counts = counts,
-        meta.data = as.data.frame(adata$obs),  # 自动导入 obs 数据
+        meta.data = as.data.frame(adata$obs),  # automatically import obs data
         assay = "RNA"
     )
     
     sdata[["RNA"]] <- AddMetaData(object = sdata[["RNA"]], metadata = as.data.frame(adata$var),   col.name = colnames(adata$var))
     
-    # 添加 PCA
+    # Add PCA
     if ("X_pca" %in% py$get_keys(adata$obsm)) {
         pca_emb <- adata$obsm['X_pca']
         rownames(pca_emb) <- colnames(sdata)
         sdata[["pca"]] <- CreateDimReducObject(
             embeddings = pca_emb,
-            loadings = adata$varm['PCs'],  # 添加 PCA 载荷
+            loadings = adata$varm['PCs'],  # add PCA loadings
             key = "PC_",
             assay = "RNA"
         )
     }
     
-    # 添加 UMAP
+    # Add UMAP
     if ("X_umap" %in% py$get_keys(adata$obsm)) {
         umap_emb <- adata$obsm['X_umap']
         rownames(umap_emb) <- colnames(sdata)
@@ -59,7 +58,7 @@ adata_to_sdata = function(adata, layers=c()) {
         )
     }
     
-    # 添加 neighbors 连接图和距离图
+    # Add neighbors connectivity and distance graphs
     if ("connectivities" %in% py$get_keys(adata$obsp)) {
         connectivities <- as(data.matrix(adata$obsp['connectivities']), "dgCMatrix")
         colnames(connectivities) <- colnames(sdata)
@@ -75,23 +74,23 @@ adata_to_sdata = function(adata, layers=c()) {
     }
     
     # ----------------------------
-    # 5. 处理非结构化数据 (uns)
+    # 5. Process unstructured data (uns)
     # ----------------------------
-    # 转换 uns 到 Seurat 的 misc
+    # Convert uns to Seurat's misc
     uns_data <- list()
     if ("hvg" %in% names(adata$uns)) {
-        uns_data$hvg <- py_to_r(adata$uns$hvg)  # 转换 Python 对象
+        uns_data$hvg <- py_to_r(adata$uns$hvg)  # convert Python object
     }
     if ("leiden" %in% names(adata$uns)) {
         uns_data$leiden <- py_to_r(adata$uns$leiden)
     }
-    # 添加其他 uns 字段...
+    # Add other uns fields...
     sdata@misc$uns <- uns_data
     
     sdata@assays$RNA$data = as(t(data.matrix(adata$X)), "dgCMatrix")
     
     for (x in py$get_keys(adata$layers)) {
-      if((grepl("bfreq|bsize|ksyn|scale_counts|pi", x))) {
+      if((grepl("koff|kon|ksyn|scale_counts", x))) {
         sdata = SetAssayData(sdata, layer = x, new.data = t(data.matrix(adata$layers[x])), assay="RNA")
       }
     }
@@ -115,14 +114,14 @@ myFindMarkers <- function(object,
   assay  <- assay %||% DefaultAssay(object)
   layer  <- layer %||% "data"
 
-  # 1️⃣ 根据 group.by 生成细胞分组 -------------------------------
+  # 1️⃣ Generate cell groups according to group.by -------------------------------
   if (!is.null(group.by)) {
     if (!group.by %in% colnames(object@meta.data))
       stop("group.by column not found in meta.data.")
     groups <- object@meta.data[[group.by]]
     levels <- unique(groups)
 
-    # 支持数字/字符型 ident
+    # Support numeric/character ident
     ident.1 <- as.character(ident.1)
     if (!ident.1 %in% levels)
       stop("ident.1 not found in group.by column.")
@@ -138,7 +137,7 @@ myFindMarkers <- function(object,
       cells2 <- colnames(object)[groups == ident.2]
     }
   } else {
-    # 如果未提供 group.by，直接把 ident.1/ident.2 当细胞名向量
+    # If group.by is not provided, treat ident.1/ident.2 directly as cell-name vectors
     cells1 <- intersect(ident.1, colnames(object))
     cells2 <- if (is.null(ident.2)) setdiff(colnames(object), cells1) else
               intersect(ident.2, colnames(object))
@@ -147,7 +146,7 @@ myFindMarkers <- function(object,
   if (length(cells1) == 0 || length(cells2) == 0)
     stop("One of the cell sets is empty.")
 
-  # 2️⃣ 取 layer 并计算差异 ------------------------------------
+  # 2️⃣ Take the layer and compute the differential ----------------------------
   mat = GetAssayData(object, assay = assay, layer=layer)
   if (inherits(mat, "DelayedArray") || inherits(mat, "HDF5Matrix"))
     mat <- as.matrix(mat)

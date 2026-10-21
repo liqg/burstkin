@@ -7,36 +7,36 @@ import torch
 import numba as nb
 from joblib import Parallel, delayed
 
-# -------------------- 1. 子进程任务函数 --------------------
+# -------------------- 1. Child-process task function --------------------
 def _predict_gene_chunk_task(adata_ref, gene_indices, model_cpu, batch_size, num_threads):
-    """单个进程处理一组基因的爆发参数预测。
+    """Predict burst parameters for one group of genes in a single process.
 
     Parameters
     ----------
     adata_ref : AnnData
-        参考数据（含 dense_expr 和邻居信息）。
+        Reference data (contains dense_expr and neighbor information).
     gene_indices : list or ndarray
-        当前进程负责的基因索引列表。
+        List of gene indices handled by the current process.
     model_cpu : nn.Module
-        已移到 CPU 的预测模型 (eval mode)。
+        Prediction model moved to CPU (eval mode).
     batch_size : int
-        每批处理的细胞数。
+        Number of cells processed per batch.
     num_threads : int
-        分配给 Numba 的线程数。
+        Number of threads allocated to Numba.
 
     Returns
     -------
     chunk_results : list of dict
-        每个元素对应一个基因的预测结果，包含:
-        - gene_idx: 基因索引
+        Each element is the prediction result for one gene, containing:
+        - gene_idx: gene index
         - kon: (n_cells,) promoter activation rate
         - koff: (n_cells,) promoter inactivation rate
         - ksyn: (n_cells,) synthesis rate
     """
-    # 按照设定的逻辑显式限制 Numba 线程数
+    # Explicitly limit the number of Numba threads as configured
     nb.set_num_threads(num_threads)
-    
-    # 局部初始化提取器
+
+    # Locally initialize the extractor
     from .features import PointFeatureExtractor
     extractor = PointFeatureExtractor(adata_ref)
     
@@ -66,37 +66,37 @@ def _predict_gene_chunk_task(adata_ref, gene_indices, model_cpu, batch_size, num
             
     return chunk_results
 
-# -------------------- 2. 统一预测入口 --------------------
+# -------------------- 2. Unified prediction entry point --------------------
 def predict(adata, model_obj, all_genes=None, n_jobs=None, batch_size=16384):
-    """对所有基因/细胞预测爆发参数，存入 adata.layers。
+    """Predict burst parameters for all genes/cells and store them in adata.layers.
 
-    采用两层并行策略:
-    - Numba 内线程级并行 (每个基因内细胞间)
-    - Joblib 多进程并行 (基因间)
-    核心数分配: threads_per_gene = ceil(n_cells/1000), n_jobs = total_cores / threads_per_gene
+    Uses a two-level parallel strategy:
+    - Numba thread-level parallelism (cells within each gene)
+    - Joblib multi-process parallelism (across genes)
+    Core allocation: threads_per_gene = ceil(n_cells/1000), n_jobs = total_cores / threads_per_gene
 
     Parameters
     ----------
     adata : AnnData
-        预处理后的数据。
+        Preprocessed data.
     model_obj : sckModel
-        训练好的模型对象。
+        Trained model object.
     all_genes : list or ndarray, optional
-        要预测的基因索引列表，默认为所有基因。
+        List of gene indices to predict; defaults to all genes.
     n_jobs : int, optional
-        Joblib 并行进程数。若为 None，根据 CPU 核心数自动计算。
+        Number of Joblib parallel processes. If None, computed automatically from CPU core count.
     batch_size : int, default=16384
-        每批推理的细胞数。
+        Number of cells per inference batch.
 
     Returns
     -------
     adata : AnnData
-        增加了爆发参数层的 adata:
+        adata with burst parameter layers added:
         - adata.layers['kon']: promoter activation rate (BP3)
         - adata.layers['koff']: promoter inactivation rate (BP3)
         - adata.layers['ksyn']: synthesis rate (BP3)
 
-        burst frequency = (kon * koff) / (kon + koff)  (严格定义)
+        burst frequency = (kon * koff) / (kon + koff)  (strict definition)
         burst size = ksyn / koff
     """
     total_cores = os.cpu_count() or 1
@@ -137,7 +137,7 @@ def predict(adata, model_obj, all_genes=None, n_jobs=None, batch_size=16384):
             full_mat[:, r["gene_idx"]] = r[key]
         adata.layers[key] = full_mat
 
-    # 若启用 dropout，输出 dropout 概率层（供下游报告/校正）
+    # If dropout is enabled, output a dropout probability layer (for downstream reporting/correction)
     dr = getattr(model_obj, "dropout_rate", 0)
     if dr != 0:
         kon_l = np.asarray(adata.layers["kon"], dtype=np.float32)
@@ -153,6 +153,6 @@ def predict(adata, model_obj, all_genes=None, n_jobs=None, batch_size=16384):
             pi = np.full_like(mu, float(dr))
         adata.layers["dropout"] = pi.astype(np.float32)
 
-    print(f"--- 预测完成 ---")
+    print(f"--- Prediction complete ---")
     return adata
 

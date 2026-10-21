@@ -4,26 +4,26 @@ import numba as nb
 import random
 import torch
 
-# -------------------- 设备管理 --------------------
+# -------------------- Device management --------------------
 def get_device():
-    """自动选择可用设备 (CUDA GPU 优先)。"""
+    """Automatically select an available device (CUDA GPU preferred)."""
     return 'cuda' if torch.cuda.is_available() else 'cpu'
 
 
 def set_global_seed(seed):
-    """全局随机种子设置（保证可复现性）。
+    """Set the global random seed (to ensure reproducibility).
 
-    同时设置 random、numpy、PyTorch (CPU + CUDA) 的种子，
-    并关闭 cuDNN 的自动优化（确保确定性的卷积计算）。
+    Sets the random, numpy and PyTorch (CPU + CUDA) seeds, and disables
+    cuDNN auto-tuning (to ensure deterministic convolution computation).
 
-    注意: Numba 的 njit(parallel=True) 内部使用的随机数
-    不受此函数控制。在并行 Numba 代码中应避免随机操作，
-    或手动管理线程级别的随机状态。
+    Note: the random numbers used internally by Numba's njit(parallel=True)
+    are not controlled by this function. Avoid random operations in parallel
+    Numba code, or manage thread-level random state manually.
 
     Parameters
     ----------
     seed : int
-        随机种子。
+        Random seed.
     """
     random.seed(seed)
     np.random.seed(seed)
@@ -37,24 +37,25 @@ def set_global_seed(seed):
     torch.backends.cudnn.benchmark = False
 
 def _stratified_non_zero(data, n_strata, n_samples):
-    """对非零数据进行分层抽样。
+    """Stratified sampling of non-zero data.
 
-    将数据按大小排序后分成 n_strata 层，每层等比例采样。
-    动态调整层数以确保每层都有足够的样本。
+    The data is sorted by magnitude and split into n_strata strata, with each
+    stratum sampled proportionally. The number of strata is adjusted dynamically
+    to ensure each stratum has enough samples.
 
     Parameters
     ----------
     data : ndarray
-        用于分层的数据值（如邻居均值）。
+        Data values used for stratification (e.g. neighbor means).
     n_strata : int
-        目标层数（自动向下调整）。
+        Target number of strata (adjusted downward automatically).
     n_samples : int
-        总采样数。
+        Total number of samples.
 
     Returns
     -------
     selected : ndarray
-        采样索引。
+        Sampled indices.
     """
     sorted_idx = np.argsort(data)
     adjusted_strata = n_strata
@@ -87,29 +88,30 @@ def cutoff_sampling(
     min_high_rate=0.05,
     cutoff=0.05,
 ) -> np.ndarray:
-    """带截止值保证的细胞采样。
+    """Cell sampling with a cutoff guarantee.
 
-    确保采样结果中非零表达细胞的比例不低于 min_high_rate，
-    避免训练时正负样本严重失衡。对非零部分使用分层抽样以
-    覆盖不同表达水平的细胞。
+    Ensures that the fraction of non-zero-expression cells in the sampled result
+    is not below min_high_rate, avoiding a severe positive/negative sample
+    imbalance during training. Stratified sampling is applied to the non-zero
+    part to cover cells at different expression levels.
 
     Parameters
     ----------
     data : ndarray
-        每个细胞的筛选值（如 neighbor_means 中目标基因的表达）。
+        Per-cell selection values (e.g. the target gene's expression in neighbor_means).
     n_strata : int
-        非零部分的分层数。
+        Number of strata for the non-zero part.
     n_samples : int
-        总采样数。
+        Total number of samples.
     min_high_rate : float, default=0.05
-        非零细胞的最低比例。
+        Minimum fraction of non-zero cells.
     cutoff : float, default=0.05
-        区分"零"和"非零"的阈值 (<= cutoff 视为零)。
+        Threshold separating "zero" from "non-zero" (values <= cutoff are treated as zero).
 
     Returns
     -------
     selected : ndarray, shape (n_samples,)
-        采样得到的细胞索引。
+        Sampled cell indices.
     """
     zero_mask = data <= cutoff
     zero_indices = np.where(zero_mask)[0]
@@ -119,9 +121,19 @@ def cutoff_sampling(
     non_zero_samples = min(int(non_zero_rate * n_samples), len(non_zero_indices))
     non_zero_selected = _stratified_non_zero(data[non_zero_indices], n_strata, non_zero_samples)
     non_zero_selected = non_zero_indices[non_zero_selected]
-    zero_selected = np.random.choice(
-        zero_indices, n_samples - len(non_zero_selected), replace=False
-    )
+    shortfall = n_samples - len(non_zero_selected)
+    if shortfall > 0:
+        # Pool = zero cells (or non-zero cells if none); allow replacement sampling
+        # when the pool is too small (training only needs an approximation), to avoid
+        # crashes from empty arrays / sample count exceeding the pool size
+        # (edge case: degenerate distribution of a gene's neighbor_means).
+        pool = zero_indices if len(zero_indices) > 0 else non_zero_indices
+        if len(pool) >= shortfall:
+            zero_selected = np.random.choice(pool, shortfall, replace=False)
+        else:
+            zero_selected = np.random.choice(pool, shortfall, replace=True)
+    else:
+        zero_selected = np.array([], dtype=int)
     combined = np.concatenate([non_zero_selected, zero_selected])
     np.random.shuffle(combined)
     return combined[:n_samples] 

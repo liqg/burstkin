@@ -7,118 +7,122 @@ import torch.special as special
 import numpy as np
 
 class BetaPoissonIntegratorQuad(nn.Module):
-    r"""Beta-Poisson 边缘似然的 Gauss-Legendre 数值积分器。
+    r"""Gauss-Legendre numerical integrator for the Beta-Poisson marginal likelihood.
 
-    核心科学问题：
-    在转录爆发模型中，每个基因在单个细胞中的 mRNA 计数 X 服从
-    Beta-Poisson 混合分布。基因的转录活性状态（on/off）由 Beta 分布刻画，
-    在 on 状态下转录本以 Poisson 过程产生。
+    Core scientific question:
+    In the transcriptional bursting model, the mRNA count X of each gene in a
+    single cell follows a Beta-Poisson mixture distribution. The transcriptional
+    activity state (on/off) of the gene is described by a Beta distribution, and
+    in the on state transcripts are produced by a Poisson process.
 
-    数学形式：
+    Mathematical form:
         X ~ Poisson(λ · z),   z ~ Beta(α, β)
 
-    其中：
-        α = kon  (burst frequency, 爆发频率)
-        β = koff (burst duration 倒数, 关闭速率)
-        λ = ksyn · (library_size / target_sum)  (有效合成速率, 经测序深度校正)
-        z = 转录活动比例 (0-1 之间的随机变量)
+    where:
+        α = kon  (burst frequency, bursting frequency)
+        β = koff (inverse burst duration, off-rate)
+        λ = ksyn · (library_size / target_sum)  (effective synthesis rate, sequencing-depth corrected)
+        z = fraction of active transcription (random variable in [0, 1])
 
-    边缘似然（即观测到 x 个 mRNA 的概率）：
+    Marginal likelihood (i.e. the probability of observing x mRNAs):
         P(x | α, β, λ) = ∫₀¹ P(x | λz) · Beta(z | α, β) dz
                        = ∫₀¹ Poisson(x; λz) · z^{α-1}(1-z)^{β-1} / B(α,β) dz
 
-    本类使用 Gauss-Legendre 求积公式进行数值积分：
+    This class performs numerical integration using the Gauss-Legendre quadrature:
         ∫₀¹ f(z) dz ≈ Σᵢ wᵢ · f(zᵢ)
 
-    其中 zᵢ 和 wᵢ 分别是 Legendre 多项式的根（映射到 [0,1]）和权重。
+    where zᵢ and wᵢ are the roots of the Legendre polynomials (mapped to [0,1]) and the weights, respectively.
 
     Parameters
     ----------
     n_nodes : int, default=64
-        Gauss-Legendre 求积节点数。节点越多积分越精确，但计算量线性增长。
-        64 个节点在大多数场景下能达到足够的精度。
+        Number of Gauss-Legendre quadrature nodes. More nodes give a more
+        accurate integral, but the cost grows linearly. In most settings
+        64 nodes achieve sufficient accuracy.
     """
     def __init__(self, n_nodes=64):
         super().__init__()
         self.n_nodes = n_nodes
 
-        # 预计算高斯-勒让德节点和权重 (映射到 [0, 1])
+        # Precompute Gauss-Legendre nodes and weights (mapped to [0, 1])
         nodes, weights = np.polynomial.legendre.leggauss(n_nodes)
         nodes_01 = (nodes + 1) / 2
         weights_01 = weights / 2
 
-        # 注册为 Buffer，随模型移动到 GPU, 不计入梯度
+        # Register as buffers: move with the model to GPU, excluded from gradients
         self.register_buffer('nodes_raw', torch.tensor(nodes_01, dtype=torch.float32))
         self.register_buffer('weights_raw', torch.tensor(weights_01, dtype=torch.float32))
 
     def forward(self, alpha, beta, lambda1, x_obs):
-        r"""计算 Beta-Poisson 边缘似然 P(x | α, β, λ)。
+        r"""Compute the Beta-Poisson marginal likelihood P(x | α, β, λ).
 
         Parameters
         ----------
         alpha : Tensor, shape (batch_size,)
-            kon (burst frequency) 参数。
+            kon (burst frequency) parameter.
         beta : Tensor, shape (batch_size,)
-            koff (burst duration 倒数) 参数。
+            koff (inverse burst duration) parameter.
         lambda1 : Tensor, shape (batch_size,)
-            经文库大小校正的有效合成速率 ksyn · (lib_size / target_sum)。
+            Effective synthesis rate corrected for library size, ksyn · (lib_size / target_sum).
         x_obs : Tensor, shape (batch_size,)
-            观测到的 mRNA 计数。
+            Observed mRNA counts.
 
         Returns
         -------
         prob : Tensor, shape (batch_size,)
-            每个样本的 Beta-Poisson 边缘概率 P(x | α, β, λ)。
+            Per-sample Beta-Poisson marginal probability P(x | α, β, λ).
         """
-        # 确保 buffer 与输入在同一设备 (CPU/GPU)
+        # Ensure buffers live on the same device as the inputs (CPU/GPU)
         device = alpha.device
         z = self.nodes_raw.to(device).unsqueeze(1)    # (n_nodes, 1)
         w = self.weights_raw.to(device).unsqueeze(1)  # (n_nodes, 1)
 
-        # 维度扩展: (batch_size,) -> (1, batch_size)
+        # Dimension expansion: (batch_size,) -> (1, batch_size)
         a = alpha.clamp(min=1e-2).unsqueeze(0)
         b = beta.clamp(min=1e-2).unsqueeze(0)
         l1 = lambda1.unsqueeze(0)
         x = x_obs.unsqueeze(0)
 
-        # --- Step 1: Beta 分布对数概率密度 ---
+        # --- Step 1: Beta log probability density ---
         # log B(α,β) = ln Γ(α) + ln Γ(β) - ln Γ(α+β)
         log_B = torch.lgamma(a) + torch.lgamma(b) - torch.lgamma(a + b)
         log_pdf_beta = (a - 1) * torch.log(z) + (b - 1) * torch.log(1 - z) - log_B
 
-        # --- Step 2: Poisson 分布对数概率质量 ---
-        curr_lambda = z * l1  # 有效 Poisson 速率
+        # --- Step 2: Poisson log probability mass ---
+        curr_lambda = z * l1  # effective Poisson rate
         log_pmf_poisson = x * torch.log(curr_lambda + 1e-12) - curr_lambda - torch.lgamma(x + 1)
 
-        # --- Step 3: 数值积分 (Gauss-Legendre) ---
+        # --- Step 3: Numerical integration (Gauss-Legendre) ---
         combined_log = log_pdf_beta + log_pmf_poisson + torch.log(w)
-        log_final_prob = torch.logsumexp(combined_log, dim=0)  # 在节点维度聚合
+        log_final_prob = torch.logsumexp(combined_log, dim=0)  # reduce over the node dimension
 
         return torch.exp(log_final_prob)
 
-# -------------------- BetaPoisson相关 --------------------
+# -------------------- BetaPoisson-related --------------------
 class BetaPoissonIntegratorMC(nn.Module):
-    r"""Beta-Poisson 边缘似然的蒙特卡洛积分器。
+    r"""Monte Carlo integrator for the Beta-Poisson marginal likelihood.
 
-    与 BetaPoissonIntegratorQuad 计算相同的边缘似然 P(x|α,β,λ)，
-    但使用 Monte Carlo 采样代替确定性求积。
+    Computes the same marginal likelihood P(x|α,β,λ) as
+    BetaPoissonIntegratorQuad, but uses Monte Carlo sampling instead of
+    deterministic quadrature.
 
-    数学形式：
+    Mathematical form:
         P(x | α, β, λ) = ∫₀¹ Poisson(x; λz) · Beta(z | α, β) dz
                        ≈ (1/N) Σᵢ Poisson(x; λzᵢ),  zᵢ ~ Beta(α, β)
 
-    当 λ 较大 ( > poisson_threshold) 时，使用 Normal 近似替代 Poisson：
+    When λ is large ( > poisson_threshold), a Normal approximation replaces Poisson:
         Poisson(λ) ≈ Normal(μ=λ, σ=√λ)
 
-    以避免数值溢出和梯度消失。
+    to avoid numerical overflow and vanishing gradients.
 
     Parameters
     ----------
     n_samples : int, default=5000
-        Monte Carlo 采样数。越多越精确，但计算开销线性增长。
+        Number of Monte Carlo samples. More samples give higher accuracy, but the
+        cost grows linearly.
     poisson_threshold : int, default=100
-        切换到 Normal 近似的 λ 阈值。当 λ > 此值时，用
-        Normal(λ, √λ) 近似 Poisson(λ) 以避免数值问题。
+        λ threshold for switching to the Normal approximation. When λ exceeds
+        this value, approximate Poisson(λ) by Normal(λ, √λ) to avoid numerical issues.
     """
     def __init__(self, n_samples=5000, poisson_threshold=100):
         super().__init__()
@@ -126,25 +130,25 @@ class BetaPoissonIntegratorMC(nn.Module):
         self.poisson_threshold = poisson_threshold
 
     def forward(self, alpha, beta, lambda1, x_obs):
-        r"""计算 Beta-Poisson 边缘似然 P(x | α, β, λ) [MC版本]。
+        r"""Compute the Beta-Poisson marginal likelihood P(x | α, β, λ) [MC version].
 
         Parameters
         ----------
         alpha : Tensor, shape (batch_size,)
-            kon (burst frequency) 参数。
+            kon (burst frequency) parameter.
         beta : Tensor, shape (batch_size,)
-            koff (burst duration 倒数) 参数。
+            koff (inverse burst duration) parameter.
         lambda1 : Tensor, shape (batch_size,)
-            经文库大小校正的有效合成速率。
+            Effective synthesis rate corrected for library size.
         x_obs : Tensor, shape (batch_size,)
-            观测到的 mRNA 计数。
+            Observed mRNA counts.
 
         Returns
         -------
         prob : Tensor, shape (batch_size,)
-            每个样本的 Beta-Poisson 边缘概率。
+            Per-sample Beta-Poisson marginal probability.
         """
-        # 从 Beta 分布采样
+        # Sample from the Beta distribution
         beta_dist = torch.distributions.Beta(alpha.clamp(min=1e-2), beta.clamp(min=1e-2))
         p_samples = beta_dist.rsample((self.n_samples,))  # (n_samples, batch)
 
@@ -152,61 +156,62 @@ class BetaPoissonIntegratorMC(nn.Module):
 
         x_obs_expanded = x_obs.unsqueeze(0).expand_as(lambda_poisson)
 
-        # 根据 Poisson 速率大小选择不同计算方法
+        # Choose the computation path based on the magnitude of the Poisson rate
         use_normal = lambda_poisson > self.poisson_threshold
         log_probs = torch.empty_like(lambda_poisson)
 
-        # 分支1: 小 λ → 直接使用 Poisson 分布
+        # Branch 1: small λ → use the Poisson distribution directly
         if (~use_normal).any():
             lp_poisson = lambda_poisson[~use_normal]
             x_poisson = x_obs_expanded[~use_normal]
             poisson_dist = torch.distributions.Poisson(lp_poisson)
             log_probs[~use_normal] = poisson_dist.log_prob(x_poisson)
 
-        # 分支2: 大 λ → Normal 近似 (避免 Poisson 数值溢出)
+        # Branch 2: large λ → Normal approximation (avoids Poisson numerical overflow)
         if use_normal.any():
             mean_normal = lambda_poisson[use_normal]
-            std_normal = torch.sqrt(mean_normal + 1e-3)  # 防止零方差
+            std_normal = torch.sqrt(mean_normal + 1e-3)  # prevent zero variance
             normal_dist = torch.distributions.Normal(mean_normal, std_normal)
             x_normal = x_obs_expanded[use_normal]
-            # 连续性校正: P(X=x) ≈ Φ(x+0.5|μ,σ) - Φ(x-0.5|μ,σ)
+            # Continuity correction: P(X=x) ≈ Φ(x+0.5|μ,σ) - Φ(x-0.5|μ,σ)
             prob_interval = normal_dist.cdf(x_normal + 0.5) - normal_dist.cdf(x_normal - 0.5)
             prob_interval = torch.clamp(prob_interval, min=1e-12)
             log_probs[use_normal] = torch.log(prob_interval)
 
-        # MC 积分: log( (1/N) Σᵢ p(x|zᵢ) ) = logsumexp(log p(x|zᵢ)) - log N
+        # MC integration: log( (1/N) Σᵢ p(x|zᵢ) ) = logsumexp(log p(x|zᵢ)) - log N
         log_mean_prob = torch.logsumexp(log_probs, dim=0) - torch.log(
             torch.tensor(self.n_samples, device=lambda1.device, dtype=log_probs.dtype))
         return torch.exp(log_mean_prob)
 
 class BetaPoissonPredictor3(nn.Module):
-    r"""BP3 爆发参数预测器 (神经网络)。
+    r"""BP3 bursting-parameter predictor (neural network).
 
-    从 26 维局部邻域特征映射到三个爆发动力学参数:
+    Maps 26-dimensional local-neighborhood features to three bursting kinetic parameters:
         kon (burst frequency), koff (off-rate), ksyn (synthesis rate)
 
-    网络架构:
+    Network architecture:
         Linear(26, 32) → Softplus → Linear(32, 32) → Softplus →
         Linear(32, 32) → Linear(32, 3)
 
-    输出层 3 个神经元分别对应:
-        [0] logit(pon) = log( kon / koff )   — 启动概率的对数几率
-        [1] log(kon)                          — 爆发频率 (log-space)
-        [2] log(ksyn)                         — 合成速率 (log-space)
+    The 3 output neurons correspond respectively to:
+        [0] logit(pon) = log( kon / koff )   — log-odds of the on probability
+        [1] log(kon)                          — burst frequency (log-space)
+        [2] log(ksyn)                         — synthesis rate (log-space)
 
-    关键物理约束 (由 forward 通过恒等关系自动满足):
+    Key physical constraint (automatically satisfied by forward via the identity):
         koff = kon · (1/pon - 1)
         ⇔ log(koff) = log(kon) - logit(pon)
 
-    所有参数在对数空间 (log-space) 中输出，范围限制在 [-9, 7] 之间
-    对应物理值范围约 [0.0001, 1097]，覆盖 scRNA-seq 数据的典型动态范围。
+    All parameters are output in log-space, clamped to the range [-9, 7],
+    corresponding to a physical range of about [0.0001, 1097], which covers the
+    typical dynamic range of scRNA-seq data.
 
     Parameters
     ----------
     input_dim : int, default=26
-        输入特征维度（对应 PointFeatureExtractor 的 26 维输出）。
+        Input feature dimension (matches the 26-dim output of PointFeatureExtractor).
     hidden_dim : int, default=32
-        隐藏层维度。
+        Hidden-layer dimension.
     """
     def __init__(self, input_dim=None, hidden_dim=32):
         super().__init__()
@@ -216,82 +221,86 @@ class BetaPoissonPredictor3(nn.Module):
             nn.Linear(hidden_dim, hidden_dim),
             nn.Softplus(),
             nn.Linear(hidden_dim, hidden_dim),
-            nn.Linear(hidden_dim, 3)  # 输出: logit(pon), log(kon), log(ksyn)
+            nn.Linear(hidden_dim, 3)  # outputs: logit(pon), log(kon), log(ksyn)
         )
         self._init_weights()
-        # 全局 dropout 函数权重 [w0, w1, w2]（仅 dropout_rate=None 自动学习时使用）
+        # Global dropout-function weights [w0, w1, w2] (used only when dropout_rate=None, auto-learned)
         # π = sigmoid(w0 + w1·log(library_size) + w2·log(μ))
         self.dropout_w = nn.Parameter(torch.zeros(3))
 
     def _init_weights(self):
-        """参数初始化：输出层用小方差 Normal + 合理偏置，隐藏层用 Xavier。"""
+        """Initialize parameters: small-variance Normal + sensible bias for the output layer, Xavier for hidden layers."""
         for layer in self.net:
             if isinstance(layer, nn.Linear):
-                if layer is self.net[-1]:  # 输出层
+                if layer is self.net[-1]:  # output layer
                     nn.init.normal_(layer.weight, mean=0.0, std=0.01)
                     nn.init.constant_(layer.bias[0], 0.1)   # logit(pon) ≈ 0.52
                     nn.init.constant_(layer.bias[1], 1.0)   # log(kon)  ≈ e ≈ 2.72
                     nn.init.constant_(layer.bias[2], 1.0)   # log(ksyn) ≈ e ≈ 2.72
-                else:  # 隐藏层
+                else:  # hidden layer
                     nn.init.xavier_normal_(layer.weight)
                     nn.init.constant_(layer.bias, 0.01)
 
     def forward(self, x):
-        r"""前向传播：特征 → 爆发参数 (log-space)。
+        r"""Forward pass: features → bursting parameters (log-space).
 
         Parameters
         ----------
         x : Tensor, shape (batch_size, input_dim)
-            输入特征矩阵（PointFeatureExtractor 的输出）。
+            Input feature matrix (the output of PointFeatureExtractor).
 
         Returns
         -------
         log_params : Tensor, shape (batch_size, 3)
-            三列分别为 [log(kon), log(koff), log(ksyn)]。
-            在对数空间返回以便于 Jacobian 正则化和 NLL 计算。
+            The three columns are [log(kon), log(koff), log(ksyn)].
+            Returned in log-space to facilitate Jacobian regularization and NLL computation.
         """
         raw = self.net(x)
         logit_pon = raw[:, 0]
         log_kon = torch.clamp(raw[:, 1], min=-9, max=7)
         log_ksyn = torch.clamp(raw[:, 2], min=-9, max=7)
 
-        # 恒等关系: log(koff) = log(kon) - logit(pon)
-        # 推导: pon = kon / (kon + koff)  ⇔  koff = kon(1/pon - 1)
+        # Identity: log(koff) = log(kon) - logit(pon)
+        # Derivation: pon = kon / (kon + koff)  ⇔  koff = kon(1/pon - 1)
         #       logit(pon) = log(kon/koff) ⇔ log(koff) = log(kon) - logit(pon)
         log_koff = torch.clamp(log_kon - logit_pon, min=-9, max=7)
 
         return torch.stack([log_kon, log_koff, log_ksyn], dim=1)
 
 class BetaPoissonNLLLoss3(nn.Module):
-    r"""BP3 模型损失函数：负对数似然 + L2 正则 + Jacobian 平滑。
+    r"""BP3 model loss: negative log-likelihood + L2 regularization + Jacobian smoothing.
 
-    损失函数由三部分组成：
+    The loss consists of three parts:
 
-    (1) 负对数似然 (NLL)：
+    (1) Negative log-likelihood (NLL):
         ℓ_nll = -mean[ log P(x_obs | kon, koff, λ_eff) ]
-    其中 λ_eff = ksyn · (library_size / target_sum) 为经测序深度校正的
-    有效合成速率，P(x|·) 由 BetaPoissonIntegratorQuad 数值积分计算。
+    where λ_eff = ksyn · (library_size / target_sum) is the effective synthesis
+    rate corrected for sequencing depth, and P(x|·) is computed by numerical
+    integration in BetaPoissonIntegratorQuad.
 
-    (2) L2 正则化：
+    (2) L2 regularization:
         ℓ_l2 = λ_l2 · mean( log_params² )
 
-    (3) Jacobian 平滑 (核心创新)：
+    (3) Jacobian smoothing (core innovation):
         ℓ_jacob = λ_smooth · Σ_{p∈{kon,koff,ksyn}} mean( ||∇_x log(p)||² )
-    该惩罚项约束模型输出对输入特征的梯度，防止预测参数在特征空间中
-    剧烈变化，消除训练中常见的"回钩"现象。
+    This penalty constrains the gradient of the model output with respect to the
+    input features, preventing the predicted parameters from varying wildly in
+    feature space and eliminating the "hook-back" phenomenon common in training.
 
-    总损失：
+    Total loss:
         ℓ_total = ℓ_nll + ℓ_l2 + ℓ_jacob
 
     Parameters
     ----------
     l2_lambda : float, default=1e-4
-        L2 正则化系数。
+        L2 regularization coefficient.
     smooth_lambda : float, default=1e-4
-        Jacobian 平滑系数。增大此值可抑制参数预测的剧烈波动。
+        Jacobian smoothing coefficient. Increasing this value suppresses violent
+        fluctuations in the predicted parameters.
     target_sum : float, default=1e4
-        文库大小标准化的目标总和 (target_sum)。用于校正不同细胞间的
-        测序深度差异: λ_eff = ksyn · (lib_size / target_sum)。
+        Target sum for library-size normalization (target_sum). Used to correct
+        sequencing-depth differences between cells:
+        λ_eff = ksyn · (lib_size / target_sum).
     """
     def __init__(self, l2_lambda=1e-4, smooth_lambda=1e-4, target_sum=1e4, dropout_rate=0):
         super().__init__()
@@ -299,42 +308,42 @@ class BetaPoissonNLLLoss3(nn.Module):
         self.l2_lambda = l2_lambda
         self.smooth_lambda = smooth_lambda
         self.target_sum = target_sum
-        # dropout 模式: 0=禁用(标准BP3) | None=自动学习 π(lib,μ) | (0,1)内固定 π
+        # dropout mode: 0=disabled (standard BP3) | None=auto-learn π(lib,μ) | fixed π in (0,1)
         self.dropout_rate = dropout_rate
 
     def forward(self, model, x_input, x_obs, library_size):
-        r"""计算 BP3 损失。
+        r"""Compute the BP3 loss.
 
         Parameters
         ----------
         model : nn.Module
-            BetaPoissonPredictor3 实例。
+            A BetaPoissonPredictor3 instance.
         x_input : Tensor, shape (batch_size, input_dim)
-            输入特征。
+            Input features.
         x_obs : Tensor, shape (batch_size,)
-            观测到的 mRNA 计数。
+            Observed mRNA counts.
         library_size : Tensor, shape (batch_size,)
-            每个细胞的文库大小（总 UMI 数）。
+            Per-cell library size (total UMI count).
 
         Returns
         -------
         total_loss : Tensor
-            标量损失值 (用于反向传播)。
+            Scalar loss value (used for backpropagation).
         loss_dict : dict
-            包含各分量用于监控: 'total', 'nll', 'l2', 'smooth'。
+            Contains each component for monitoring: 'total', 'nll', 'l2', 'smooth'.
         """
-        # 1. 开启输入梯度追踪 → 计算 Jacobian
+        # 1. Enable input gradient tracking → compute the Jacobian
         x_input.requires_grad_(True)
 
-        # 2. 前向预测 (log-space)
+        # 2. Forward prediction (log-space)
         log_params = model(x_input)
         log_kon, log_koff, log_ksyn = log_params[:, 0], log_params[:, 1], log_params[:, 2]
 
-        # --- Jacobian 正则化 ---
+        # --- Jacobian regularization ---
         def calc_jacobian_norm(output, inputs):
-            """计算 ||∇_inputs output||² 的 batch 均值。
+            """Compute the batch mean of ||∇_inputs output||².
 
-            即每个样本在特征空间上的梯度范数平方的平均值。
+            That is, the mean over samples of the squared gradient norm in feature space.
             """
             grads = torch.autograd.grad(
                 outputs=output.sum(),
@@ -349,22 +358,22 @@ class BetaPoissonNLLLoss3(nn.Module):
                   calc_jacobian_norm(log_ksyn, x_input))
         smooth_loss = self.smooth_lambda * j_loss
 
-        # 3. NLL: 还原为线性尺度并计算 Beta-Poisson 似然
+        # 3. NLL: map back to linear scale and compute the Beta-Poisson likelihood
         kon, koff, ksyn = torch.exp(log_kon), torch.exp(log_koff), torch.exp(log_ksyn)
         lambda_eff = ksyn * (library_size / self.target_sum)
 
         prob = self.integrator(kon, koff, lambda_eff, x_obs)
 
-        # --- dropout (zero-inflation): 分离技术性丢失 ---
+        # --- dropout (zero-inflation): separate technical dropout ---
         # P(X=0) = π + (1−π)·P_BP(0) ;  P(X=x) = (1−π)·P_BP(x)  (x≥1)
-        # dropout_rate: 0=禁用 | None=自动学习 | (0,1)固定。None != 0 → 均视为开启。
+        # dropout_rate: 0=disabled | None=auto-learn | fixed in (0,1). None != 0 → both treated as enabled.
         dropout_on = (self.dropout_rate != 0)
         if dropout_on:
             prob0 = self.integrator(kon, koff, lambda_eff, torch.zeros_like(x_obs))
             if self.dropout_rate is None:
-                # 自动学习: π = sigmoid(w0 + w1·log(lib) + w2·log(μ))，w 全局共享 → 可辨识
+                # Auto-learn: π = sigmoid(w0 + w1·log(lib) + w2·log(μ)), w globally shared → identifiable
                 pon = kon / (kon + koff + 1e-10)
-                mu = lambda_eff * pon                          # 期望计数
+                mu = lambda_eff * pon                          # expected count
                 logit_pi = (model.dropout_w[0]
                             + model.dropout_w[1] * torch.log(library_size + 1.0)
                             + model.dropout_w[2] * torch.log(mu + 1e-6))
@@ -376,10 +385,10 @@ class BetaPoissonNLLLoss3(nn.Module):
 
         nll_loss = -torch.log(torch.clamp(prob, 1e-8, 1.0)).mean()
 
-        # 4. L2 正则
+        # 4. L2 regularization
         l2_loss = self.l2_lambda * (log_params ** 2).mean()
 
-        # 5. 总损失
+        # 5. Total loss
         total_loss = nll_loss + l2_loss + smooth_loss
         loss_dict = {
             "total": total_loss,
@@ -390,12 +399,13 @@ class BetaPoissonNLLLoss3(nn.Module):
 
         return total_loss, loss_dict
 
-# -------------------- sckModel 类 --------------------
+# -------------------- sckModel class --------------------
 class sckModel:
-    """sckinet 模型高层封装。
+    """High-level wrapper for the burstkin model.
 
-    统一管理预测器 (Predictor) 和损失函数 (Loss)，提供一致的训练/推理接口。
-    使用 BP3 (Beta-Poisson 3-参数) 模型。
+    Manages the predictor (Predictor) and the loss function (Loss) together,
+    providing a consistent training/inference interface.
+    Uses the BP3 (Beta-Poisson 3-parameter) model.
 
     Usage
     -----
@@ -406,15 +416,15 @@ class sckModel:
     Parameters
     ----------
     input_dim : int, default=26
-        输入特征维度（对应 26 维局部邻域特征）。
+        Input feature dimension (matches the 26-dim local-neighborhood features).
     hidden_dim : int, default=32
-        预测器隐藏层维度。
+        Predictor hidden-layer dimension.
     target_sum : float, default=1e4
-        文库大小标准化的目标总和。
+        Target sum for library-size normalization.
     l2_lambda : float, default=1e-4
-        L2 正则化系数。
+        L2 regularization coefficient.
     smooth_lambda : float, default=1e-4
-        Jacobian 平滑系数。
+        Jacobian smoothing coefficient.
     """
     def __init__(self, input_dim: int = 26, hidden_dim: int = 32, target_sum: float = 1e4,
                  l2_lambda: float = 1e-4, smooth_lambda: float = 1e-4, dropout_rate=0):
@@ -424,7 +434,7 @@ class sckModel:
         self.smooth_lambda = smooth_lambda
         self.target_sum = target_sum
         self.dropout_rate = dropout_rate
-        self.loss_history = []    # 训练损失历史 (list, 训练结束后转为 pd.DataFrame)
+        self.loss_history = []    # Training loss history (list, converted to pd.DataFrame after training)
         self.model = BetaPoissonPredictor3(input_dim, hidden_dim)
         self.loss_fn = BetaPoissonNLLLoss3(
             l2_lambda=self.l2_lambda,

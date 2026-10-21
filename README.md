@@ -1,23 +1,23 @@
-# sckinet — Single-Cell Kinetic Inference Toolbox
+# BurstKin — per-cell transcriptional burst kinetics
 
 Infer transcriptional burst parameters (kon, koff, ksyn) from scRNA-seq data using deep learning.
 
 ## Quick start
 
 ```python
-import sckinet
+import burstkin
 
 # Read data
-adata = sckinet.read_cellranger_h5("filtered_feature_bc_matrix.h5")
+adata = burstkin.read_cellranger_h5("filtered_feature_bc_matrix.h5")
 
 # Preprocess (PCA, KNN, UMAP)
-adata = sckinet.preprocess_data(adata)
+adata = burstkin.preprocess_data(adata)
 
 # Train model
-model = sckinet.train(adata, model_name="BP3")
+model = burstkin.train(adata, model_name="BP3")
 
 # Predict burst parameters
-adata = sckinet.predict(adata, model)
+adata = burstkin.predict(adata, model)
 
 # Results in adata.layers
 # adata.layers['kon']  — promoter activation rate

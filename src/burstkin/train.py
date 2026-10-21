@@ -11,25 +11,26 @@ from .utils import cutoff_sampling, get_device
 from .features import PointFeatureExtractor
 from .models import sckModel
 
-# -------------------- 早停类 --------------------
+# -------------------- Early stopping --------------------
 class EarlyStopper:
-    """基于滑动窗口均值的早停控制器。
+    """Early-stopping controller based on a sliding-window mean.
 
-    监控训练损失，当损失在连续 patience 个窗口内没有显著改善
-    (improvement < min_delta) 时触发早停。
+    Monitors the training loss and triggers early stopping when the loss
+    shows no significant improvement (improvement < min_delta) over
+    `patience` consecutive windows.
 
     Parameters
     ----------
     model : nn.Module
-        被训练的 PyTorch 模型（用于保存检查点）。
+        PyTorch model being trained (used to save checkpoints).
     optimizer : Optimizer
-        优化器（用于保存状态）。
+        Optimizer (used to save state).
     window_size : int, default=10
-        滑动窗口大小，用于平滑损失曲线。
+        Sliding window size used to smooth the loss curve.
     patience : int, default=20
-        连续多少个窗口无改善即触发早停。
+        Number of consecutive windows without improvement before early stopping.
     min_delta : float, default=0.1
-        判断"改善"的最小损失下降阈值。
+        Minimum loss decrease required to count as an "improvement".
     """
     def __init__(self, model, optimizer, window_size=10, patience=20, min_delta=0.1):
         self.window_size = window_size
@@ -42,17 +43,17 @@ class EarlyStopper:
         self.no_improve_count = 0
 
     def check_stop(self, current_loss):
-        """检查是否满足早停条件。
+        """Check whether the early-stopping condition is met.
 
         Parameters
         ----------
         current_loss : float
-            当前 step 的平均损失。
+            Mean loss of the current step.
 
         Returns
         -------
         stop : bool
-            True 表示应停止训练。
+            True if training should stop.
         """
         self.loss_raw.append(current_loss)
 
@@ -73,25 +74,26 @@ class EarlyStopper:
         return False
 
 def create_stratified_groups(x, y, n_groups):
-    """按 y 降序排序后均分为 n_groups 组，组内随机打乱。
+    """Sort by y in descending order, split evenly into n_groups, shuffle within groups.
 
-    用于基因分层抽样：按表达普及率 (expr_cell_pcnt) 排序，
-    将高表达和低表达基因均匀分配到每个 mini-batch 中，
-    确保每个 step 都覆盖不同表达水平的基因。
+    Used for gene stratified sampling: sort by expression prevalence
+    (expr_cell_pcnt) so that high- and low-expressed genes are distributed
+    evenly across each mini-batch, ensuring every step covers genes at
+    different expression levels.
 
     Parameters
     ----------
     x : ndarray
-        待分组的元素数组（如基因索引）。
+        Array of elements to group (e.g. gene indices).
     y : ndarray
-        用于排序的值（如基因表达细胞比例），降序排列。
+        Values used for sorting (e.g. fraction of expressing cells), in descending order.
     n_groups : int
-        组数。
+        Number of groups.
 
     Returns
     -------
     groups : list of ndarray
-        分组后的数组列表，每组内部已随机打乱。
+        List of grouped arrays, each shuffled internally.
     """
     if len(x) != len(y):
         raise ValueError("x and y must have the same length")
@@ -122,65 +124,66 @@ def train(
     patience=40,
     dropout_rate=0,
 ):
-    """sckinet 模型训练入口。
+    """Entry point for burstkin model training.
 
-    两层训练循环:
-    - 外层 (Super-Epoch): 每次重新对所有基因进行分层抽样分组，
-      并重新初始化学习率调度器。
-    - 内层 (Step/Mini-Epoch): 每组基因依次训练。每个 step 内:
-      1. 从当前基因组中取 n_genes 个基因
-      2. 对每个基因用 cutoff_sampling 抽取 n_cells 个细胞
-      3. 用 PointFeatureExtractor 提取 26 维特征
-      4. 计算 Beta-Poisson NLL + Jacobian 正则损失
-      5. 梯度累积更新
+    Two-level training loop:
+    - Outer (Super-Epoch): re-run stratified sampling of all genes each time,
+      and re-initialize the learning rate scheduler.
+    - Inner (Step/Mini-Epoch): train each gene group in turn. Within each step:
+      1. Draw n_genes genes from the current gene set
+      2. Draw n_cells cells per gene using cutoff_sampling
+      3. Extract 26-dim features using PointFeatureExtractor
+      4. Compute Beta-Poisson NLL + Jacobian regularization loss
+      5. Update via gradient accumulation
 
     Parameters
     ----------
     adata : AnnData
-        预处理后的数据（需含 counts, neighbor_means, neighbor_indices 等）。
+        Preprocessed data (must contain counts, neighbor_means, neighbor_indices, etc.).
     lr : float, default=3e-3
-        Adam 优化器学习率。
+        Adam optimizer learning rate.
     target_sum : float, optional
-        文库大小标准化的目标值。若为 None，则用 library_size 中位数。
+        Target value for library size normalization. If None, uses the median of library_size.
     min_nonzero_rate : float, default=0.01
-        每个基因在采样细胞中最低非零表达比例，低于此值则跳过该基因。
+        Minimum non-zero expression fraction per gene among sampled cells; genes below this are skipped.
     l2_lambda : float, default=1e-4
-        L2 正则化系数。
+        L2 regularization coefficient.
     smooth_lambda : float, default=1e-4
-        Jacobian 平滑系数。
+        Jacobian smoothing coefficient.
     dropout_rate : {0, None, float}, default=0
-        技术性 dropout (zero-inflation) 处理:
-        - 0        : 禁用 (标准 BP3)；
-        - None     : 自动学习全局 dropout 函数 π = sigmoid(w0+w1·log(lib)+w2·log(μ))；
-        - 其他 (0,1): 用固定 dropout 概率。
+        Technical dropout (zero-inflation) handling:
+        - 0        : disabled (standard BP3);
+        - None     : automatically learn the global dropout function π = sigmoid(w0+w1·log(lib)+w2·log(μ));
+        - other (0,1): use a fixed dropout probability.
     device : str, optional
-        训练设备 ('cuda' / 'cpu')，默认自动检测。
+        Training device ('cuda' / 'cpu'); auto-detected by default.
     max_epochs : int, default=300
-        最大训练轮数。
+        Maximum number of training epochs.
     min_epochs : int, default=100
-        最少训练轮数（早停在达到此值前不会触发）。
+        Minimum number of training epochs (early stopping will not trigger before reaching this).
     n_genes : int, default=200
-        每个 step 中采样的基因数。
+        Number of genes sampled per step.
     n_cells : int, default=200
-        每个基因采样的细胞数。
+        Number of cells sampled per gene.
     gpu_batch_size : int, default=4096
-        GPU 前向传播的 batch size（总 batch = n_genes × n_cells，
-        当超出此大小时自动梯度累积）。
+        Batch size for the GPU forward pass (total batch = n_genes × n_cells;
+        gradient accumulation is applied automatically when this size is exceeded).
     print_loss : bool, default=False
-        是否每 50 epoch 打印损失值。
+        Whether to print the loss every 50 epochs.
     min_delta : float, default=0.01
-        早停的最小损失下降阈值。
+        Minimum loss decrease threshold for early stopping.
     min_pcnt : float, default=0.02
-        基因过滤最低表达细胞比例（expr_cell_pcnt < 此值的基因不参与训练）。
+        Minimum expressing-cell fraction for gene filtering (genes with
+        expr_cell_pcnt < this value are excluded from training).
     patience : int, default=40
-        早停的耐心轮数。
+        Patience (number of epochs) for early stopping.
 
     Returns
     -------
     model : sckModel
-        训练好的模型，包含:
-        - model.model: 训练后的 BetaPoissonPredictor3
-        - model.loss_history: pd.DataFrame，包含每个 step 的损失记录
+        Trained model, containing:
+        - model.model: trained BetaPoissonPredictor3
+        - model.loss_history: pd.DataFrame with the loss record for each step
     """
     device = device if device is not None else get_device()
     target_batch_size = n_genes * n_cells 
@@ -194,11 +197,11 @@ def train(
     model.model = model.model.to(device)
     optimizer = torch.optim.Adam(model.model.parameters(), lr=lr, weight_decay=1e-4)
     
-    # 早停初始化
+    # Early stopping initialization
     try:
         early_stopper = EarlyStopper(model.model, optimizer, window_size=10, patience=patience, min_delta=min_delta)
     except NameError:
-        print("警告: 缺少 EarlyStopper 定义，跳过早停。")
+        print("Warning: EarlyStopper definition missing, skipping early stopping.")
         class MockStopper:
             def __init__(self, patience): self.no_improve_count = 0; self.patience = patience
             def check_stop(self, loss):
@@ -207,16 +210,16 @@ def train(
         early_stopper = MockStopper(patience)
 
 
-    # --- I. 基因预过滤 --- 
+    # --- I. Gene pre-filtering ---
     all_genes_idx = np.where(adata.var['expr_cell_pcnt'] > min_pcnt)[0]
     n_gene_groups = n_genes
     
     max_steps_per_super_epoch = math.ceil(len(all_genes_idx) / n_gene_groups)
 
-    print("\n--- 训练配置 ---")
-    print(f"总训练 Epoch 限制: {max_epochs}")
-    print(f"每个 Super-Epoch 包含的 Steps: {max_steps_per_super_epoch}")
-    print(f"目标 Target Batch Size: {target_batch_size}")
+    print("\n--- Training configuration ---")
+    print(f"Total training epoch limit: {max_epochs}")
+    print(f"Steps per Super-Epoch: {max_steps_per_super_epoch}")
+    print(f"Target Batch Size: {target_batch_size}")
 
     super_epoch = 0
     current_epoch = 0 
@@ -225,13 +228,13 @@ def train(
     neighbor_distances = adata.uns['neighbor_distances']
 
     extractor = PointFeatureExtractor(adata)
-    # 用于保存历史记录的列表
+    # List used to store the history records
     history_list = []
     early_stopped = False
-    # --- II. 外部循环 (Super-Epoch) ---
+    # --- II. Outer loop (Super-Epoch) ---
     while current_epoch < max_epochs and not early_stopped:
-        
-        # 1. --- 重新分组 ---
+
+        # 1. --- Re-grouping ---
         try:
             gene_groups = create_stratified_groups(
                 all_genes_idx, 
@@ -239,10 +242,10 @@ def train(
                 n_gene_groups
             )
         except NameError:
-            print("错误: 缺少 create_stratified_groups 定义，无法进行分层抽样。")
+            print("Error: create_stratified_groups definition missing, cannot perform stratified sampling.")
             return model
-        
-        # 2. 重新初始化学习率调度器
+
+        # 2. Re-initialize the learning rate scheduler
         scheduler = CosineAnnealingLR(
             optimizer, 
             T_max=max_steps_per_super_epoch, 
@@ -250,9 +253,9 @@ def train(
         )
         
         if print_loss:
-             print(f"\n--- Super-Epoch {super_epoch + 1}: 重新分组，开始 {max_steps_per_super_epoch} Steps 训练 ---")
-        
-        # 3. --- 内部训练循环 (Steps/Mini-Epochs) ---
+             print(f"\n--- Super-Epoch {super_epoch + 1}: re-grouped, starting {max_steps_per_super_epoch} Steps of training ---")
+
+        # 3. --- Inner training loop (Steps/Mini-Epochs) ---
         for step in range(max_steps_per_super_epoch):
             
             if current_epoch >= max_epochs:
@@ -263,7 +266,7 @@ def train(
             
             k = step 
             
-            # --- Step 1 & 2: 基因抽样、细胞抽样和特征提取 ---
+            # --- Step 1 & 2: gene sampling, cell sampling and feature extraction ---
             current_genes = [group[k % len(group)] for group in gene_groups]
             current_genes = np.array(current_genes, dtype=int)
             
@@ -275,25 +278,25 @@ def train(
             
             for gene_idx_in_batch, g in enumerate(current_genes):
                 
-                # 细胞抽样: 使用 cutoff_sampling
+                # Cell sampling: use cutoff_sampling
                 try:
                     cell_indices = cutoff_sampling(adata.layers["neighbor_means"][:, g].flatten(), 10, n_cells)
                 except NameError:
-                    print("错误: 缺少 cutoff_sampling 定义。")
+                    print("Error: cutoff_sampling definition missing.")
                     return model
-                
-                # 非零比例检查 
+
+                # Non-zero fraction check
                 if np.sum(adata.layers['counts'][cell_indices, g].toarray().flatten() > 0) / n_cells < min_nonzero_rate:
                     continue
 
-                # 特征提取: 使用 extractor
+                # Feature extraction: use extractor
                 try:
                     features1 = extractor.extract(cell_indices, np.full_like(cell_indices, g))
                 except NameError:
-                    print("错误: 缺少 extract_graph_features_numba 定义。请确保已导入。")
+                    print("Error: extract_graph_features_numba definition missing. Make sure it is imported.")
                     return model
-                
-                # 数据填充
+
+                # Data filling
                 features1 = np.asarray(features1, dtype=np.float32)
                 
                 i = n_success_genes * n_cells
@@ -309,18 +312,18 @@ def train(
 
             if actual_batch_size == 0:
                 if print_loss:
-                    print(f"Step {step + 1}: 警告：所有基因均因非零比例过低而被跳过。跳过此 Step。")
+                    print(f"Step {step + 1}: Warning: all genes were skipped due to too-low non-zero fraction. Skipping this Step.")
                 current_epoch += 1
                 scheduler.step()
                 continue
             
-            # 根据成功基因数截断数据
+            # Truncate data to the number of successful genes
             features_np_full = features_np_full[:actual_batch_size]
             x_obs_np_full = x_obs_np_full[:actual_batch_size]
             library_size_np_full = library_size_np_full[:actual_batch_size]
             
             
-            # Target Batch 内部随机打乱 (SGD 优化)
+            # Random shuffle inside the Target Batch (SGD optimization)
             shuffle_idx = np.random.permutation(actual_batch_size)
             
             features_np_full = features_np_full[shuffle_idx]
@@ -330,21 +333,21 @@ def train(
             optimizer.zero_grad(set_to_none=True)
             total_batches_processed = 0
             
-            # --- Step 3: 梯度累积循环 ---
+            # --- Step 3: gradient accumulation loop ---
             ACCUMULATION_STEPS_ACTUAL = math.ceil(actual_batch_size / gpu_batch_size)
 
             step_losses = {"total": 0.0, "nll": 0.0, "l2": 0.0, "smooth": 0.0}
             for j in range(0, actual_batch_size, gpu_batch_size):
                 end_j = min(j + gpu_batch_size, actual_batch_size)
                 
-                # 数据切片、转换为 Tensor
+                # Slice data and convert to Tensor
                 features = torch.from_numpy(features_np_full[j:end_j]).float().to(device)
                 x_obs = torch.from_numpy(x_obs_np_full[j:end_j]).float().to(device)
                 library_size = torch.from_numpy(library_size_np_full[j:end_j]).float().to(device)
                 
                 loss, loss_components = model.loss_fn(model.model, features, x_obs, library_size)
                 
-                # 累加各部分损失值
+                # Accumulate the loss components
                 for k in step_losses.keys():
                     step_losses[k] += loss_components[k].item()                
                 
@@ -352,17 +355,17 @@ def train(
                 total_loss += loss.item()
                 total_batches_processed += 1
 
-            # 权重更新
+            # Weight update
             torch.nn.utils.clip_grad_norm_(model.model.parameters(), 1.0)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             
-            # --- 计算平均损失和占比 ---
+            # --- Compute average loss and proportions ---
             if total_batches_processed > 0:
                 avg_loss = {k: v / total_batches_processed for k, v in step_losses.items()}
                 total_val = avg_loss["total"]
                 
-                # 构造这一行的记录
+                # Build the record for this row
                 record = {
                     "epoch": current_epoch + 1,
                     "super_epoch": super_epoch + 1,
@@ -371,18 +374,18 @@ def train(
                     "loss_nll": avg_loss["nll"],
                     "loss_l2": avg_loss["l2"],
                     "loss_smooth": avg_loss["smooth"],
-                    # 计算占比 (%)
+                    # Compute proportions (%)
                     "pcnt_nll": (avg_loss["nll"] / total_val) * 100,
                     "pcnt_l2": (avg_loss["l2"] / total_val) * 100,
                     "pcnt_smooth": (avg_loss["smooth"] / total_val) * 100,
                     "lr": optimizer.param_groups[0]['lr']
                 }
                 history_list.append(record)
-                avg_step_loss = avg_loss["total"] # 用于早停检查
+                avg_step_loss = avg_loss["total"] # used for early stopping check
             else:
                 avg_step_loss = 0.0
                     
-            # --- 损失、早停和调度 (以 Step 为单位) ---
+            # --- Loss, early stopping and scheduling (per Step) ---
             avg_step_loss = total_loss / total_batches_processed if total_batches_processed > 0 else 0.0
             
             if print_loss and current_epoch % 50 == 0:
@@ -390,10 +393,10 @@ def train(
             
             if device == 'cuda': torch.cuda.empty_cache()
             gc.collect() 
-            # 早停检查
+            # Early stopping check
             model.loss_history.append(avg_step_loss)
             if current_epoch >= min_epochs and early_stopper.check_stop(avg_step_loss):
-                print(f"早停触发于总 Epoch {current_epoch+1}")
+                print(f"Early stopping triggered at total Epoch {current_epoch+1}")
                 early_stopped = True
                 break
                 
@@ -403,5 +406,5 @@ def train(
         super_epoch += 1 
 
     model.loss_history = pd.DataFrame(history_list)
-    print(f"\n训练完成。已达到最大 Epochs {max_epochs}。")
+    print(f"\nTraining complete. Reached maximum Epochs {max_epochs}.")
     return model

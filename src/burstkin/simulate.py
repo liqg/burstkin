@@ -10,20 +10,20 @@ from scipy.stats import beta, poisson
 from typing import Optional, Sequence, Union
 
 def simulate_nb2(adata):
-    """基于 NB2 (Negative Binomial 2-参数) 模型生成模拟计数。
+    """Generate simulated counts from the NB2 (Negative Binomial 2-parameter) model.
 
-    模拟逻辑:
-        X ~ NB(r, p),  其中 r = burst frequency, p = 1/(1+burst size)
+    Simulation logic:
+        X ~ NB(r, p),  where r = burst frequency, p = 1/(1+burst size)
 
     Parameters
     ----------
     adata : AnnData
-        包含爆发参数的 AnnData 对象。
+        AnnData object containing burst parameters.
 
     Returns
     -------
     sim_matrix : ndarray, shape (n_cells, n_genes)
-        模拟的计数矩阵。
+        Simulated count matrix.
     """
     kon = adata.layers['kon']
     koff = adata.layers['koff']
@@ -36,29 +36,29 @@ def simulate_nb2(adata):
 
 
 def simulate_bp3(adata, target_sum=1e4, use_real_libsize=True):
-    r"""基于 BP3 (Beta-Poisson 3-参数) 模型生成模拟计数。
+    r"""Generate simulated counts from the BP3 (Beta-Poisson 3-parameter) model.
 
-    模拟逻辑:
+    Simulation logic:
         z ~ Beta(kon, koff)
         X ~ Poisson(z · ksyn_eff)
 
-    其中 ksyn_eff = ksyn · (library_size / target_sum) 为
-    经真实文库大小校正的有效合成速率，使模拟的方差更接近真实数据。
+    where ksyn_eff = ksyn · (library_size / target_sum) is
+    the effective synthesis rate corrected by the true library size, bringing the simulated variance closer to real data.
 
     Parameters
     ----------
     adata : AnnData
-        包含 BP3 预测爆发参数的 AnnData 对象。
+        AnnData object containing BP3-predicted burst parameters.
     target_sum : float, default=1e4
-        训练时使用的文库大小标准化目标值。
+        Library-size normalization target used during training.
     use_real_libsize : bool, default=True
-        是否使用真实文库大小缩放 ksyn。若为 False，
-        则直接用训练好的 ksyn（标准化尺度）。
+        Whether to scale ksyn by the true library size. If False,
+        the trained ksyn (normalized scale) is used directly.
 
     Returns
     -------
     sim_matrix : ndarray, shape (n_cells, n_genes)
-        模拟的计数矩阵。
+        Simulated count matrix.
     """
     kon = adata.layers['kon']
     koff = adata.layers['koff']

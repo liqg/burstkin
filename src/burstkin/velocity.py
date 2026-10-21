@@ -1,20 +1,20 @@
 # -*- coding: utf-8 -*-
-"""爆发速度 (burst velocity) 推断。
+"""Burst velocity inference.
 
-根据 BP3 爆发参数 (kon/koff/ksyn) 与 kNN 平滑的 spliced/unspliced 计数
-计算 per-gene velocity，并按 scVelo 风格的 HVG + R² + gamma 门控
-选择 velocity genes（排除核糖体基因），输出 per-cell velocity 与方向一致性度量。
+Compute per-gene velocity from BP3 burst parameters (kon/koff/ksyn) and kNN-smoothed
+spliced/unspliced counts, then select velocity genes by scVelo-style HVG + R² + gamma
+gating (ribosomal genes excluded), and write per-cell velocity and a direction-coherence metric.
 
-仅包含 burst velocity 本身所需的步骤 (平滑/公式/基因门控/coherence)。
-scVelo 的 stream/velocity graph 等可视化在 notebook 中调用 scvelo 完成。
+Covers only the steps needed for burst velocity itself (smoothing/formula/gene gating/coherence).
+Visualizations such as the scVelo stream/velocity graph are done in the notebook by calling scvelo.
 
-依赖 scvelo 计算 moments 平滑与 HVG (函数内懒加载，未安装时给出提示)。
+Depends on scvelo for moments smoothing and HVG (lazily imported; a hint is shown if absent).
 
-主要函数:
-    compute_burst_velocity  爆发速度计算与基因选择
-    velocity_coherence      速度方向一致性度量 (cosine)
+Main functions:
+    compute_burst_velocity  burst velocity computation and gene selection
+    velocity_coherence      velocity direction-coherence metric (cosine)
 
-参考: scripts/gastrulation_e75_velocity.ipynb (已验证: 700 genes, coherence ~0.68)
+Reference: scripts/gastrulation_e75_velocity.ipynb (validated: 700 genes, coherence ~0.68)
 """
 import numpy as np
 import scanpy as sc
@@ -22,35 +22,35 @@ from scipy.sparse import csr_matrix
 from typing import List, Tuple
 
 
-# -------------------- 1. 内部工具 --------------------
+# -------------------- 1. Internal helpers --------------------
 
 def _as_dense(arr):
-    """稀疏数组转稠密 ndarray (float64)。"""
+    """Convert a sparse array to a dense ndarray (float64)."""
     if hasattr(arr, "toarray"):
         return arr.toarray()
     return np.asarray(arr)
 
 
 def _check_required(adata, spliced_key, unspliced_key):
-    """校验必要输入；缺失时给出明确错误信息。"""
+    """Validate required inputs; raise a clear error when anything is missing."""
     need = ["kon", "koff", "ksyn", spliced_key, unspliced_key]
     missing = [k for k in need if k not in adata.layers]
     if missing:
         raise ValueError(
-            "sckinet.velocity: missing required layers: "
+            "burstkin.velocity: missing required layers: "
             + ", ".join(missing)
-            + " (run sckinet.predict and set spliced/unspliced layers)"
+            + " (run burstkin.predict and set spliced/unspliced layers)"
         )
     if "library_size" not in adata.obs and "counts" not in adata.layers:
         raise ValueError(
-            "sckinet.velocity: obs['library_size'] or layers['counts'] required"
+            "burstkin.velocity: obs['library_size'] or layers['counts'] required"
         )
     if "connectivities" not in adata.obsp and "X_pca" not in adata.obsm:
         print("  WARNING: no neighbors graph; will build one via PCA")
 
 
 def _exclude_ribo(adata):
-    """核糖体基因掩码 (RPS/RPL/MRPS/MRPL 前缀, 大小写不敏感)。"""
+    """Ribosomal gene mask (RPS/RPL/MRPS/MRPL prefixes, case-insensitive)."""
     gn = np.array([str(g).upper() for g in adata.var_names])
     return np.array([
         g.startswith("RPS") or g.startswith("RPL")
@@ -60,17 +60,17 @@ def _exclude_ribo(adata):
 
 
 def _build_shared_hvg(adata, n_top_genes, hvg_min_shared_counts):
-    """复现 notebook 的 scVelo 共享 HVG 流程。
+    """Reproduce the notebook's scVelo shared-HVG pipeline.
 
-    在 total=spliced+unspliced 的临时 AnnData 上做
-    filter_genes -> normalize_per_cell -> log1p -> highly_variable_genes(seurat)。
+    Run on a temporary AnnData of total=spliced+unspliced:
+    filter_genes -> normalize_per_cell -> log1p -> highly_variable_genes(seurat).
 
     Returns
     -------
     hvg : np.ndarray[bool]
-        (n_vars,) 布尔掩码，与 adata.var_names 对齐。
+        (n_vars,) boolean mask, aligned with adata.var_names.
     tmp : AnnData
-        规范化后的临时对象（scvelo_overlap 复用它做 scVelo 独立选择）。
+        Normalized temporary object (scvelo_overlap reuses it for scVelo's independent selection).
     """
     import scvelo as scv
     uns_raw = _as_dense(adata.layers["unspliced"])
@@ -81,7 +81,7 @@ def _build_shared_hvg(adata, n_top_genes, hvg_min_shared_counts):
     tmp.var_names = adata.var_names
     tmp.layers["spliced"] = csr_matrix(spl_raw.astype(np.float32))
     tmp.layers["unspliced"] = csr_matrix(uns_raw.astype(np.float32))
-    # official scVelo preprocessing (0.3.4: filter_and_normalize 不 log、不支持 n_top_genes)
+    # official scVelo preprocessing (0.3.4: filter_and_normalize does not log, no n_top_genes)
     scv.pp.filter_and_normalize(tmp, min_shared_counts=hvg_min_shared_counts)
     sc.pp.log1p(tmp)
     sc.pp.highly_variable_genes(tmp, n_top_genes=n_top_genes, flavor="seurat")
@@ -91,11 +91,11 @@ def _build_shared_hvg(adata, n_top_genes, hvg_min_shared_counts):
 
 
 def _run_moments(adata, n_pcs, n_neighbors):
-    """执行 scv.pp.moments，返回平滑后的 (uns_s, spl_s)。
+    """Run scv.pp.moments and return the smoothed (uns_s, spl_s).
 
-    scv.pp.moments 会原地归一化 raw spliced/unspliced 层，且复用现有邻居图
-    (仅当邻居数 < n_neighbors 时重建)。这里在调用前保存 raw 副本、调用后恢复，
-    保证函数幂等、不污染输入层。
+    scv.pp.moments normalizes the raw spliced/unspliced layers in place and reuses the existing
+    neighbor graph (rebuilding only when the neighbor count < n_neighbors). Here we save raw copies
+    before the call and restore them after, keeping the function idempotent and input layers untouched.
     """
     import scvelo as scv
     orig_s = adata.layers["spliced"].copy()
@@ -104,15 +104,15 @@ def _run_moments(adata, n_pcs, n_neighbors):
         sc.tl.pca(adata, n_comps=n_pcs)
         sc.pp.neighbors(adata, n_neighbors=n_neighbors, n_pcs=n_pcs)
     scv.pp.moments(adata, n_pcs=n_pcs, n_neighbors=n_neighbors)
-    uns_s = _as_dense(adata.layers["Mu"]).astype(np.float32)   # 平滑 unspliced
-    spl_s = _as_dense(adata.layers["Ms"]).astype(np.float32)   # 平滑 spliced
+    uns_s = _as_dense(adata.layers["Mu"]).astype(np.float32)   # smoothed unspliced
+    spl_s = _as_dense(adata.layers["Ms"]).astype(np.float32)   # smoothed spliced
     adata.layers["spliced"] = orig_s
     adata.layers["unspliced"] = orig_u
     return uns_s, spl_s
 
 
 def _coherence_from(vb, adata):
-    """方向一致性: z-score 后细胞速度向量与 kNN 邻域均值方向的余弦均值。"""
+    """Direction coherence: mean cosine between z-scored per-cell velocity and its kNN-mean direction."""
     vb = np.nan_to_num(vb).astype(np.float64)
     conn = adata.obsp["connectivities"]
     d = np.asarray(conn.sum(1)).ravel()
@@ -126,10 +126,10 @@ def _coherence_from(vb, adata):
 
 
 def _smooth_velocity_field(v, adata, w=0.5):
-    """V2 速度场平滑：v_s = w·v + (1-w)·kNN 邻域均值（基因空间, connectivities 加权）。
+    """V2 velocity-field smoothing: v_s = w·v + (1-w)·kNN neighborhood mean (gene space, connectivities-weighted).
 
-    去涡流主药（见 burst-velocity-denoise）：杀亚邻域尺度逐基因残差符号翻转（涡流
-    直接来源），不动宏观方向。v 为 (n_obs, n_vars) 稠密速度场；返回同形状 float32。
+    Main remedy for swirls (see burst-velocity-denoise): removes sub-neighborhood-scale per-gene residual
+    sign flips (the direct source of swirls) without moving the macro direction. v is the (n_obs, n_vars) dense field; returns float32, same shape.
     """
     conn = adata.obsp["connectivities"].tocsr()
     deg = np.asarray(conn.sum(1)).ravel()
@@ -138,59 +138,59 @@ def _smooth_velocity_field(v, adata, w=0.5):
     return (w * v + (1 - w) * nbr_mean).astype(np.float32)
 
 
-# -------------------- 2. 爆发速度计算 --------------------
+# -------------------- 2. Burst velocity computation --------------------
 
 def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unspliced",
                            n_neighbors=30, n_pcs=30, min_ratio_g=0.002, min_r2=0.01,
                            min_gamma=0.01, max_genes=700, exclude_ribosomal=True,
                            n_top_genes=2000, hvg_min_shared_counts=20,
                            field_smooth_w=0.5, verbose=True):
-    """计算逐细胞-基因爆发速度并选择 velocity genes。
+    """Compute per-cell-gene burst velocity and select velocity genes.
 
-    依据 BP3 期望 ne = ksyn·pon·(lib/ts)·ratio_g 与 Beta-Poisson 方差
-    Var[new] 对 kNN 平滑后的 unspliced 做标准化残差:
+    Standardized residuals of the kNN-smoothed unspliced against the BP3 expectation
+    ne = ksyn·pon·(lib/ts)·ratio_g and the Beta-Poisson variance Var[new]:
     v = (uns_s - ne) / sqrt(Var[new] + 1)
 
-    基因选择 (scVelo 风格关键条件 + 上限):
-        1) 共享 HVG (scVelo 2000 seurat)
+    Gene selection (scVelo-style key criteria + cap):
+        1) shared HVG (scVelo 2000 seurat)
         2) ratio_g > min_ratio_g
-        3) 预测 R² > min_r2  (BP3 期望解释的 unspliced 方差)
-        4) 方向 gamma > min_gamma  (平滑 unspliced~spliced 斜率, per-cell 归一化)
-        5) spliced/unspliced 检出
-        6) 排除核糖体基因 (可选)
-        7) 最多保留 max_genes 个 (按跨细胞 std 排序)
+        3) prediction R² > min_r2  (unspliced variance explained by the BP3 expectation)
+        4) direction gamma > min_gamma  (smoothed unspliced~spliced slope, per-cell normalized)
+        5) spliced/unspliced detection
+        6) exclude ribosomal genes (optional)
+        7) keep at most max_genes (ranked by cross-cell std)
 
     Parameters
     ----------
     adata : AnnData
-        需含 layers['kon'|'koff'|'ksyn'] (sckinet.predict 输出)、
-        layers[spliced_key]/[unspliced_key] (raw counts)、
-        obs['library_size'] 或 layers['counts'] (preprocess_data 输出)、
-        obsp['connectivities'] (可缺省, 缺省时自动建图)。
+        Must contain layers['kon'|'koff'|'ksyn'] (burstkin.predict output),
+        layers[spliced_key]/[unspliced_key] (raw counts),
+        obs['library_size'] or layers['counts'] (preprocess_data output),
+        obsp['connectivities'] (optional; a graph is built automatically if absent).
     spliced_key, unspliced_key : str
-        raw spliced/unspliced 所在层名。
+        Layer names holding raw spliced/unspliced.
     n_neighbors, n_pcs : int
-        仅在建邻居图时生效；已存在的 connectivities 会被复用 (与 notebook 一致)。
+        Used only when building the neighbor graph; existing connectivities are reused (as in the notebook).
     min_ratio_g, min_r2, min_gamma : float
-        ratio/R²/方向性阈值。
+        ratio/R²/directionality thresholds.
     max_genes : int
-        保留的 velocity genes 上限。
+        Maximum number of retained velocity genes.
     exclude_ribosomal : bool
-        是否排除核糖体基因 (RPS/RPL/MRPS/MRPL)。
+        Whether to exclude ribosomal genes (RPS/RPL/MRPS/MRPL).
     n_top_genes, hvg_min_shared_counts : int
-        scVelo 共享 HVG 参数。
+        scVelo shared-HVG parameters.
     field_smooth_w : float
-        V2 速度场平滑权重（0 关闭；0.5 默认：v_s=0.5·v+0.5·kNN 邻域均值，
-        基因空间 connectivities 加权）。去涡流主药，杀亚邻域残差符号翻转。
+        V2 velocity-field smoothing weight (0 disables; 0.5 default: v_s=0.5·v+0.5·kNN mean,
+        gene-space connectivities-weighted). Main swirl remedy, kills sub-neighborhood residual sign flips.
     verbose : bool
 
     Returns
     -------
     adata : AnnData
-        原地写入 layers['velocity'] (全基因空间, mask 外为 0)、
-        var['velocity_genes'] (bool)、var['velocity_r2'|'velocity_gamma'|'velocity_std']、
-        var['velocity_hvg'] (bool, scVelo 共享 HVG)、var['velocity_ratio_g']、
-        obs['velocity'] (逐细胞平均速度)。
+        Writes in place layers['velocity'] (full gene space, 0 outside the mask),
+        var['velocity_genes'] (bool), var['velocity_r2'|'velocity_gamma'|'velocity_std'],
+        var['velocity_hvg'] (bool, scVelo shared HVG), var['velocity_ratio_g'],
+        obs['velocity'] (per-cell mean velocity).
     """
     _check_required(adata, spliced_key, unspliced_key)
     if spliced_key != "spliced":
@@ -198,21 +198,21 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
     if unspliced_key != "unspliced":
         adata.layers["unspliced"] = adata.layers[unspliced_key]
 
-    # 1) 共享 HVG
+    # 1) Shared HVG
     shared_hvg, _ = _build_shared_hvg(adata, n_top_genes, hvg_min_shared_counts)
 
-    # 2) raw 检出门 (必须在 moments 前, 用原始计数; float32 足够, 降低大基因数内存)
+    # 2) raw detection gate (must precede moments, uses raw counts; float32 is enough, saves memory on many genes)
     uns_raw = _as_dense(adata.layers["unspliced"]).astype(np.float32)
     spl_raw = _as_dense(adata.layers["spliced"]).astype(np.float32)
     det_u = (uns_raw > 0).any(axis=0)
     det_s = (spl_raw > 0).any(axis=0)
 
-    # 3) kNN 平滑
+    # 3) kNN smoothing
     uns_s, spl_s = _run_moments(adata, n_pcs, n_neighbors)
     total_s = uns_s + spl_s
     ratio_g = uns_s.sum(axis=0) / (total_s.sum(axis=0) + 1e-10)
 
-    # 4) burst velocity 公式
+    # 4) burst velocity formula
     kon = adata.layers["kon"]
     koff = adata.layers["koff"]
     ksyn = adata.layers["ksyn"]
@@ -228,7 +228,7 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
         * koff / (kon * (kon + koff + 1) + 1e-10)
     v_burst = (uns_s - ne) / np.sqrt(var_new + 1)
 
-    # 5) scVelo 风格关键条件
+    # 5) scVelo-style key criteria
     vg_mask = ratio_g > min_ratio_g
     ss_tot = ((uns_s - uns_s.mean(axis=0)) ** 2).sum(axis=0) + 1e-10
     ss_res = ((uns_s - ne) ** 2).sum(axis=0)
@@ -240,7 +240,7 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
     excl = _exclude_ribo(adata) if exclude_ribosomal else np.zeros(adata.n_vars, bool)
     mask_v = shared_hvg & vg_mask & ~excl & velo_key
 
-    # 6) cap ≤ max_genes (按跨细胞 std; 注意不能全局 argsort 否则会选到 -1)
+    # 6) cap ≤ max_genes (by cross-cell std; do not argsort globally or -1 entries get picked)
     gvs = np.nanstd(v_burst, axis=0)
     gvs[~mask_v] = -1.0
     if mask_v.sum() > max_genes:
@@ -250,7 +250,7 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
         mask_v[_keep] = True
         gvs[~mask_v] = -1.0
 
-    # 7) 写出（写入前可选 V2 场平滑：对速度场做基因空间 kNN 混合）
+    # 7) write out (optional V2 field smoothing before writing: gene-space kNN mixing of the velocity field)
     vh = np.nan_to_num(v_burst[:, mask_v], nan=0.0)
     v_full = np.zeros((adata.n_obs, adata.n_vars), dtype=np.float32)
     v_full[:, mask_v] = vh
@@ -261,13 +261,13 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
     adata.var["velocity_r2"] = r2_g
     adata.var["velocity_gamma"] = gamma_g
     adata.var["velocity_std"] = gvs
-    adata.var["velocity_hvg"] = shared_hvg       # scVelo 共享 HVG (供 scVelo 独立选择)
-    adata.var["velocity_ratio_g"] = ratio_g      # 平滑 unspliced 比例 (供诊断复用)
+    adata.var["velocity_hvg"] = shared_hvg       # scVelo shared HVG (for scVelo's independent selection)
+    adata.var["velocity_ratio_g"] = ratio_g      # smoothed unspliced ratio (reused for diagnostics)
     if mask_v.sum() == 0:
         adata.obs["velocity"] = np.nan
         print("  WARNING: no velocity genes selected — loosen thresholds or check inputs")
         return adata
-    vc = np.nanmean(v_full[:, mask_v], axis=1)   # 用平滑后场（与写入层一致）
+    vc = np.nanmean(v_full[:, mask_v], axis=1)   # use the smoothed field (consistent with the written layer)
     adata.obs["velocity"] = vc
 
     if verbose:
@@ -279,18 +279,18 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
     return adata
 
 
-# -------------------- 3. 方向一致性 --------------------
+# -------------------- 3. Direction coherence --------------------
 
 def velocity_coherence(adata, vkey="velocity"):
-    """速度场方向一致性。
+    """Direction coherence of the velocity field.
 
-    计算 z-score 后逐细胞速度向量与其 kNN 邻域均值方向 (connectivities 加权)
-    的余弦相似度均值。0 = 白噪声, 1 = 完全一致 (scVelo 约 0.71)。
+    Mean cosine similarity between the z-scored per-cell velocity vector and the direction of its
+    kNN neighborhood mean (connectivities-weighted). 0 = white noise, 1 = fully coherent (scVelo ~0.71).
 
     Parameters
     ----------
     adata : AnnData
-        需含 layers[vkey]、obsp['connectivities']、var['velocity_genes']。
+        Must contain layers[vkey], obsp['connectivities'], var['velocity_genes'].
     vkey : str
 
     Returns
@@ -298,9 +298,9 @@ def velocity_coherence(adata, vkey="velocity"):
     float
     """
     if vkey not in adata.layers:
-        raise ValueError(f"sckinet.velocity: missing layers['{vkey}']")
+        raise ValueError(f"burstkin.velocity: missing layers['{vkey}']")
     if "connectivities" not in adata.obsp:
-        raise ValueError("sckinet.velocity: missing obsp['connectivities']")
+        raise ValueError("burstkin.velocity: missing obsp['connectivities']")
     if "velocity_genes" in adata.var:
         mask = adata.var["velocity_genes"].values
     else:

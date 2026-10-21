@@ -9,6 +9,13 @@ build/
 # Jupyter
 .ipynb_checkpoints/
 
+# Sphinx docs
+docs/_build/
+
+# 大文件防呆：数据不进仓库；示例数据确需提交时用 git add -f
+*.h5ad
+*.h5
+
 # OS
 .DS_Store
 Thumbs.db
