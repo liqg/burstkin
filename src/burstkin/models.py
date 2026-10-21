@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import math
 import torch
 import torch.nn as nn
 import torch.distributions as dist
@@ -183,238 +184,523 @@ class BetaPoissonIntegratorMC(nn.Module):
             torch.tensor(self.n_samples, device=lambda1.device, dtype=log_probs.dtype))
         return torch.exp(log_mean_prob)
 
-class BetaPoissonPredictor3(nn.Module):
-    r"""BP3 bursting-parameter predictor (neural network).
+# -------------------- Predictor architecture --------------------
+_LOG_PARAM_MIN = -9.0
+_LOG_PARAM_MAX = 7.0
 
-    Maps 26-dimensional local-neighborhood features to three bursting kinetic parameters:
-        kon (burst frequency), koff (off-rate), ksyn (synthesis rate)
 
-    Network architecture:
-        Linear(26, 32) → Softplus → Linear(32, 32) → Softplus →
-        Linear(32, 32) → Linear(32, 3)
+def _make_softplus_trunk(input_dim, hidden_dim):
+    """Build the shared feature trunk used by every model variant.
 
-    The 3 output neurons correspond respectively to:
-        [0] logit(pon) = log( kon / koff )   — log-odds of the on probability
-        [1] log(kon)                          — burst frequency (log-space)
-        [2] log(ksyn)                         — synthesis rate (log-space)
+    The layout is identical to the original BP3 backbone:
+        Linear(input_dim, hidden_dim) -> Softplus
+        Linear(hidden_dim, hidden_dim) -> Softplus
+        Linear(hidden_dim, hidden_dim)
 
-    Key physical constraint (automatically satisfied by forward via the identity):
-        koff = kon · (1/pon - 1)
-        ⇔ log(koff) = log(kon) - logit(pon)
-
-    All parameters are output in log-space, clamped to the range [-9, 7],
-    corresponding to a physical range of about [0.0001, 1097], which covers the
-    typical dynamic range of scRNA-seq data.
-
-    Parameters
-    ----------
-    input_dim : int, default=26
-        Input feature dimension (matches the 26-dim output of PointFeatureExtractor).
-    hidden_dim : int, default=32
-        Hidden-layer dimension.
+    Keeping the last hidden layer linear is intentional: it matches the current
+    BP3 architecture, and every model below uses this exact trunk. Only the
+    output head differs between models.
     """
-    def __init__(self, input_dim=None, hidden_dim=32):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim),
-            nn.Softplus(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.Softplus(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.Linear(hidden_dim, 3)  # outputs: logit(pon), log(kon), log(ksyn)
-        )
-        self._init_weights()
-        # Global dropout-function weights [w0, w1, w2] (used only when dropout_rate=None, auto-learned)
-        # π = sigmoid(w0 + w1·log(library_size) + w2·log(μ))
-        self.dropout_w = nn.Parameter(torch.zeros(3))
+    return nn.Sequential(
+        nn.Linear(input_dim, hidden_dim),
+        nn.Softplus(),
+        nn.Linear(hidden_dim, hidden_dim),
+        nn.Softplus(),
+        nn.Linear(hidden_dim, hidden_dim),
+    )
 
-    def _init_weights(self):
-        """Initialize parameters: small-variance Normal + sensible bias for the output layer, Xavier for hidden layers."""
-        for layer in self.net:
+
+class _BurstKinPredictor(nn.Module):
+    """Base class: shared 26 -> 32 -> 32 -> 32 trunk + a model-specific head.
+
+    Subclasses set ``n_params``, ``has_zero_inflation``, ``param_names`` and
+    implement ``forward``. ``forward`` always returns a tensor whose first
+    ``n_params`` columns are kinetic parameters in log space; if
+    ``has_zero_inflation`` is true, the final column is the zero-inflation
+    gate logit.
+    """
+
+    n_params = 0
+    has_zero_inflation = False
+    param_names = ()
+
+    def __init__(self, input_dim=26, hidden_dim=32):
+        super().__init__()
+        self.input_dim = int(input_dim)
+        self.hidden_dim = int(hidden_dim)
+        self.trunk = _make_softplus_trunk(self.input_dim, self.hidden_dim)
+        for layer in self.trunk:
             if isinstance(layer, nn.Linear):
-                if layer is self.net[-1]:  # output layer
-                    nn.init.normal_(layer.weight, mean=0.0, std=0.01)
-                    nn.init.constant_(layer.bias[0], 0.1)   # logit(pon) ≈ 0.52
-                    nn.init.constant_(layer.bias[1], 1.0)   # log(kon)  ≈ e ≈ 2.72
-                    nn.init.constant_(layer.bias[2], 1.0)   # log(ksyn) ≈ e ≈ 2.72
-                else:  # hidden layer
-                    nn.init.xavier_normal_(layer.weight)
-                    nn.init.constant_(layer.bias, 0.01)
+                nn.init.xavier_normal_(layer.weight)
+                nn.init.constant_(layer.bias, 0.01)
+        n_out = self.n_params + (1 if self.has_zero_inflation else 0)
+        self.head = nn.Linear(self.hidden_dim, n_out)
+        nn.init.normal_(self.head.weight, mean=0.0, std=0.01)
+        nn.init.constant_(self.head.bias, 0.01)
+        self._init_head_bias()
+
+    def _init_head_bias(self):
+        """Override selected head biases in subclasses."""
+
+    def _raw(self, x):
+        return self.head(self.trunk(x))
 
     def forward(self, x):
-        r"""Forward pass: features → bursting parameters (log-space).
+        raise NotImplementedError
 
-        Parameters
-        ----------
-        x : Tensor, shape (batch_size, input_dim)
-            Input feature matrix (the output of PointFeatureExtractor).
 
-        Returns
-        -------
-        log_params : Tensor, shape (batch_size, 3)
-            The three columns are [log(kon), log(koff), log(ksyn)].
-            Returned in log-space to facilitate Jacobian regularization and NLL computation.
+class BetaPoissonPredictor3(_BurstKinPredictor):
+    r"""BP3 bursting-parameter predictor (neural network).
+
+    Maps 26-dimensional local-neighborhood features to three bursting kinetic
+    parameters: kon (burst frequency), koff (off-rate), ksyn (synthesis rate).
+
+    The 3 output neurons correspond respectively to:
+        [0] logit(pon) = log(kon / koff)   -- log-odds of the on probability
+        [1] log(kon)                        -- burst frequency (log-space)
+        [2] log(ksyn)                       -- synthesis rate (log-space)
+
+    Key physical constraint (automatically satisfied by forward via the identity):
+        koff = kon * (1/pon - 1)
+        <=> log(koff) = log(kon) - logit(pon)
+
+    All parameters are returned in log space, clamped to [-9, 7].
+    """
+
+    n_params = 3
+    has_zero_inflation = False
+    param_names = ("kon", "koff", "ksyn")
+
+    def _init_head_bias(self):
+        nn.init.constant_(self.head.bias[0], 0.1)   # logit(pon) ~= 0.52
+        nn.init.constant_(self.head.bias[1], 1.0)   # log(kon)  ~= e
+        nn.init.constant_(self.head.bias[2], 1.0)   # log(ksyn) ~= e
+
+    def __init__(self, input_dim=26, hidden_dim=32):
+        super().__init__(input_dim, hidden_dim)
+        # Global dropout-function weights [w0, w1, w2], used only when the BP3
+        # loss is configured with dropout_rate=None (auto-learned technical dropout).
+        # pi = sigmoid(w0 + w1*log(library_size) + w2*log(mu))
+        self.dropout_w = nn.Parameter(torch.zeros(3))
+
+    def load_state_dict(self, state_dict, strict=True, assign=False):
+        """Load current keys, or remap pre-refactor ``net.*`` BP3 checkpoints.
+
+        The shared-trunk refactor renamed ``net.0/2/4`` to ``trunk.0/2/4`` and
+        ``net.5`` to ``head``.  This mapping keeps old BP3 checkpoints loadable;
+        the forward computation is unchanged.
         """
-        raw = self.net(x)
+        if any(k.startswith("net.") for k in state_dict):
+            remapped = {}
+            for key, value in state_dict.items():
+                if key.startswith("net.5."):
+                    remapped["head." + key.split("net.5.", 1)[1]] = value
+                elif key.startswith("net."):
+                    remapped["trunk." + key.split("net.", 1)[1]] = value
+                else:
+                    remapped[key] = value
+            state_dict = remapped
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
+
+    def forward(self, x):
+        raw = self._raw(x)
         logit_pon = raw[:, 0]
-        log_kon = torch.clamp(raw[:, 1], min=-9, max=7)
-        log_ksyn = torch.clamp(raw[:, 2], min=-9, max=7)
+        log_kon = torch.clamp(raw[:, 1], min=_LOG_PARAM_MIN, max=_LOG_PARAM_MAX)
+        log_ksyn = torch.clamp(raw[:, 2], min=_LOG_PARAM_MIN, max=_LOG_PARAM_MAX)
 
         # Identity: log(koff) = log(kon) - logit(pon)
-        # Derivation: pon = kon / (kon + koff)  ⇔  koff = kon(1/pon - 1)
-        #       logit(pon) = log(kon/koff) ⇔ log(koff) = log(kon) - logit(pon)
-        log_koff = torch.clamp(log_kon - logit_pon, min=-9, max=7)
+        # Derivation: pon = kon / (kon + koff)  <=>  koff = kon(1/pon - 1)
+        log_koff = torch.clamp(log_kon - logit_pon,
+                               min=_LOG_PARAM_MIN, max=_LOG_PARAM_MAX)
 
         return torch.stack([log_kon, log_koff, log_ksyn], dim=1)
 
-class BetaPoissonNLLLoss3(nn.Module):
-    r"""BP3 model loss: negative log-likelihood + L2 regularization + Jacobian smoothing.
 
-    The loss consists of three parts:
+class ZifBetaPoissonPredictor3(_BurstKinPredictor):
+    """Zero-inflated BP3 predictor (ZBP3): BP3 head + a learned gate logit.
 
-    (1) Negative log-likelihood (NLL):
-        ℓ_nll = -mean[ log P(x_obs | kon, koff, λ_eff) ]
-    where λ_eff = ksyn · (library_size / target_sum) is the effective synthesis
-    rate corrected for sequencing depth, and P(x|·) is computed by numerical
-    integration in BetaPoissonIntegratorQuad.
-
-    (2) L2 regularization:
-        ℓ_l2 = λ_l2 · mean( log_params² )
-
-    (3) Jacobian smoothing (core innovation):
-        ℓ_jacob = λ_smooth · Σ_{p∈{kon,koff,ksyn}} mean( ||∇_x log(p)||² )
-    This penalty constrains the gradient of the model output with respect to the
-    input features, preventing the predicted parameters from varying wildly in
-    feature space and eliminating the "hook-back" phenomenon common in training.
-
-    Total loss:
-        ℓ_total = ℓ_nll + ℓ_l2 + ℓ_jacob
-
-    Parameters
-    ----------
-    l2_lambda : float, default=1e-4
-        L2 regularization coefficient.
-    smooth_lambda : float, default=1e-4
-        Jacobian smoothing coefficient. Increasing this value suppresses violent
-        fluctuations in the predicted parameters.
-    target_sum : float, default=1e4
-        Target sum for library-size normalization (target_sum). Used to correct
-        sequencing-depth differences between cells:
-        λ_eff = ksyn · (lib_size / target_sum).
+    Columns: [log(kon), log(koff), log(ksyn), logit(pi)].  The BP3 ``p_on``
+    identity is preserved for the first three columns; ``pi`` is the extra
+    probability of an inactive (dropout) state.
     """
-    def __init__(self, l2_lambda=1e-4, smooth_lambda=1e-4, target_sum=1e4, dropout_rate=0):
+
+    n_params = 3
+    has_zero_inflation = True
+    param_names = ("kon", "koff", "ksyn")
+
+    def _init_head_bias(self):
+        nn.init.constant_(self.head.bias[0], 0.1)
+        nn.init.constant_(self.head.bias[1], 1.0)
+        nn.init.constant_(self.head.bias[2], 1.0)
+        nn.init.constant_(self.head.bias[3], -2.0)  # pi ~= 0.12 at initialization
+
+    def forward(self, x):
+        raw = self._raw(x)
+        logit_pon = raw[:, 0]
+        log_kon = torch.clamp(raw[:, 1], min=_LOG_PARAM_MIN, max=_LOG_PARAM_MAX)
+        log_ksyn = torch.clamp(raw[:, 2], min=_LOG_PARAM_MIN, max=_LOG_PARAM_MAX)
+        log_koff = torch.clamp(log_kon - logit_pon,
+                               min=_LOG_PARAM_MIN, max=_LOG_PARAM_MAX)
+        logit_pi = raw[:, 3]
+        return torch.stack([log_kon, log_koff, log_ksyn, logit_pi], dim=1)
+
+
+class NegativeBinomialPredictor2(_BurstKinPredictor):
+    """NB2 predictor: columns [log(r), log(b)].
+
+    The likelihood uses PyTorch's ``NegativeBinomial(total_count=r,
+    logits=log(b * lib / target_sum))``, whose mean is
+    ``r * b * lib / target_sum`` and whose variance is ``mu + mu**2 / r``.
+    """
+
+    n_params = 2
+    has_zero_inflation = False
+    param_names = ("r", "b")
+
+    def _init_head_bias(self):
+        nn.init.constant_(self.head.bias[0], 1.5)
+        nn.init.constant_(self.head.bias[1], 1.0)
+
+    def forward(self, x):
+        raw = self._raw(x)
+        log_r = torch.clamp(raw[:, 0], min=_LOG_PARAM_MIN, max=_LOG_PARAM_MAX)
+        log_b = torch.clamp(raw[:, 1], min=_LOG_PARAM_MIN, max=_LOG_PARAM_MAX)
+        return torch.stack([log_r, log_b], dim=1)
+
+
+class ZifNegativeBinomialPredictor2(_BurstKinPredictor):
+    """ZNB2 predictor: columns [log(r), log(b), logit(pi)]."""
+
+    n_params = 2
+    has_zero_inflation = True
+    param_names = ("r", "b")
+
+    def _init_head_bias(self):
+        nn.init.constant_(self.head.bias[0], 1.5)
+        nn.init.constant_(self.head.bias[1], 1.0)
+        nn.init.constant_(self.head.bias[2], -2.0)  # pi ~= 0.12 at initialization
+
+    def forward(self, x):
+        raw = self._raw(x)
+        log_r = torch.clamp(raw[:, 0], min=_LOG_PARAM_MIN, max=_LOG_PARAM_MAX)
+        log_b = torch.clamp(raw[:, 1], min=_LOG_PARAM_MIN, max=_LOG_PARAM_MAX)
+        logit_pi = raw[:, 2]
+        return torch.stack([log_r, log_b, logit_pi], dim=1)
+
+# -------------------- Loss functions --------------------
+_LOG_PROB_MIN = math.log(1e-8)
+
+
+def _calc_jacobian_norm(output, inputs):
+    """Batch mean of ||d output / d inputs||^2 (feature-space Jacobian norm)."""
+    grads = torch.autograd.grad(
+        outputs=output.sum(),
+        inputs=inputs,
+        create_graph=True,
+        retain_graph=True,
+    )[0]
+    return (grads ** 2).sum(dim=1).mean()
+
+
+class _BaseParamNLLLoss(nn.Module):
+    """Shared NLL + L2 + Jacobian regularisation for all model variants.
+
+    Subclasses only define the observation log-likelihood and the analytic
+    moments through ``_log_prob_from_output`` and ``_moments_from_output``.
+    The regularisation is therefore identical across BP3, NB2, ZNB2 and ZBP3:
+
+    * L2: mean of squared kinetic log-parameters (the zero-inflation gate is
+      not L2-penalised, matching the current BP3 auto-dropout behaviour).
+    * Jacobian: mean squared input gradient for each kinetic log-parameter;
+      for zero-inflated models the gate logit is included as an additional
+      output, matching the current BP3 auto-dropout behaviour.
+    """
+
+    def __init__(self, l2_lambda=1e-4, smooth_lambda=1e-4, target_sum=1e4):
         super().__init__()
-        self.integrator = BetaPoissonIntegratorQuad()
         self.l2_lambda = l2_lambda
         self.smooth_lambda = smooth_lambda
         self.target_sum = target_sum
-        # dropout mode: 0=disabled (standard BP3) | None=auto-learn π(lib,μ) | fixed π in (0,1)
-        self.dropout_rate = dropout_rate
+
+    def _log_prob_from_output(self, out, x_obs, library_size):
+        raise NotImplementedError
+
+    def _moments_from_output(self, out, library_size):
+        raise NotImplementedError
+
+    def log_prob(self, model, x_input, x_obs, library_size):
+        """Per-observation log probability, without regularisation (for evaluation)."""
+        with torch.no_grad():
+            out = model(x_input)
+            return self._log_prob_from_output(out, x_obs, library_size)
+
+    def moments(self, model, x_input, library_size):
+        """Analytic mean/variance and kinetic parameters (for evaluation)."""
+        with torch.no_grad():
+            out = model(x_input)
+            moments = self._moments_from_output(out, library_size)
+            moments["log_params"] = out
+        return moments
 
     def forward(self, model, x_input, x_obs, library_size):
-        r"""Compute the BP3 loss.
-
-        Parameters
-        ----------
-        model : nn.Module
-            A BetaPoissonPredictor3 instance.
-        x_input : Tensor, shape (batch_size, input_dim)
-            Input features.
-        x_obs : Tensor, shape (batch_size,)
-            Observed mRNA counts.
-        library_size : Tensor, shape (batch_size,)
-            Per-cell library size (total UMI count).
-
-        Returns
-        -------
-        total_loss : Tensor
-            Scalar loss value (used for backpropagation).
-        loss_dict : dict
-            Contains each component for monitoring: 'total', 'nll', 'l2', 'smooth'.
-        """
-        # 1. Enable input gradient tracking → compute the Jacobian
         x_input.requires_grad_(True)
+        out = model(x_input)
+        n_kin = model.n_params
 
-        # 2. Forward prediction (log-space)
-        log_params = model(x_input)
-        log_kon, log_koff, log_ksyn = log_params[:, 0], log_params[:, 1], log_params[:, 2]
-
-        # --- Jacobian regularization ---
-        def calc_jacobian_norm(output, inputs):
-            """Compute the batch mean of ||∇_inputs output||².
-
-            That is, the mean over samples of the squared gradient norm in feature space.
-            """
-            grads = torch.autograd.grad(
-                outputs=output.sum(),
-                inputs=inputs,
-                create_graph=True,
-                retain_graph=True
-            )[0]
-            return (grads ** 2).sum(dim=1).mean()
-
-        j_loss = (calc_jacobian_norm(log_kon, x_input) +
-                  calc_jacobian_norm(log_koff, x_input) +
-                  calc_jacobian_norm(log_ksyn, x_input))
+        j_loss = sum(_calc_jacobian_norm(out[:, i], x_input) for i in range(n_kin))
+        if model.has_zero_inflation:
+            j_loss = j_loss + _calc_jacobian_norm(out[:, n_kin], x_input)
         smooth_loss = self.smooth_lambda * j_loss
 
-        # 3. NLL: map back to linear scale and compute the Beta-Poisson likelihood
-        kon, koff, ksyn = torch.exp(log_kon), torch.exp(log_koff), torch.exp(log_ksyn)
-        lambda_eff = ksyn * (library_size / self.target_sum)
+        log_prob = self._log_prob_from_output(out, x_obs, library_size)
+        nll_loss = -log_prob.mean()
+        l2_loss = self.l2_lambda * (out[:, :n_kin] ** 2).mean()
 
-        prob = self.integrator(kon, koff, lambda_eff, x_obs)
-
-        # --- dropout (zero-inflation): separate technical dropout ---
-        # P(X=0) = π + (1−π)·P_BP(0) ;  P(X=x) = (1−π)·P_BP(x)  (x≥1)
-        # dropout_rate: 0=disabled | None=auto-learn | fixed in (0,1). None != 0 → both treated as enabled.
-        dropout_on = (self.dropout_rate != 0)
-        if dropout_on:
-            prob0 = self.integrator(kon, koff, lambda_eff, torch.zeros_like(x_obs))
-            if self.dropout_rate is None:
-                # Auto-learn: π = sigmoid(w0 + w1·log(lib) + w2·log(μ)), w globally shared → identifiable
-                pon = kon / (kon + koff + 1e-10)
-                mu = lambda_eff * pon                          # expected count
-                logit_pi = (model.dropout_w[0]
-                            + model.dropout_w[1] * torch.log(library_size + 1.0)
-                            + model.dropout_w[2] * torch.log(mu + 1e-6))
-                pi = torch.sigmoid(logit_pi)
-                j_loss = j_loss + calc_jacobian_norm(logit_pi, x_input)
-            else:
-                pi = torch.full_like(x_obs, float(self.dropout_rate))
-            prob = torch.where(x_obs == 0, pi + (1 - pi) * prob0, (1 - pi) * prob)
-
-        nll_loss = -torch.log(torch.clamp(prob, 1e-8, 1.0)).mean()
-
-        # 4. L2 regularization
-        l2_loss = self.l2_lambda * (log_params ** 2).mean()
-
-        # 5. Total loss
         total_loss = nll_loss + l2_loss + smooth_loss
-        loss_dict = {
+        return total_loss, {
             "total": total_loss,
             "nll": nll_loss,
             "l2": l2_loss,
             "smooth": smooth_loss,
         }
 
-        return total_loss, loss_dict
+
+class BetaPoissonNLLLoss3(_BaseParamNLLLoss):
+    r"""BP3 loss: Beta-Poisson NLL + L2 + Jacobian smoothing.
+
+    P(x | kon, koff, lambda_eff) is computed by Gauss-Legendre integration over
+    z ~ Beta(kon, koff), with lambda_eff = ksyn * (library_size / target_sum).
+
+    The optional ``dropout_rate`` argument retains the original BP3 technical
+    dropout feature (0=off, None=auto-learned global gate, float=fixed gate).
+    The head-based ZBP3 model is separate and always uses a learned gate.
+    """
+
+    def __init__(self, l2_lambda=1e-4, smooth_lambda=1e-4, target_sum=1e4, dropout_rate=0):
+        super().__init__(l2_lambda=l2_lambda, smooth_lambda=smooth_lambda,
+                         target_sum=target_sum)
+        self.integrator = BetaPoissonIntegratorQuad()
+        self.dropout_rate = dropout_rate
+
+    def _bp_parameters(self, out, library_size):
+        kon = torch.exp(out[:, 0])
+        koff = torch.exp(out[:, 1])
+        ksyn = torch.exp(out[:, 2])
+        lambda_eff = ksyn * (library_size / self.target_sum)
+        return kon, koff, ksyn, lambda_eff
+
+    def _log_prob_from_output(self, out, x_obs, library_size):
+        kon, koff, ksyn, lambda_eff = self._bp_parameters(out, library_size)
+        prob = self.integrator(kon, koff, lambda_eff, x_obs)
+        return torch.log(torch.clamp(prob, 1e-8, 1.0))
+
+    def _moments_from_output(self, out, library_size):
+        kon, koff, ksyn, lambda_eff = self._bp_parameters(out, library_size)
+        denom = kon + koff + 1e-10
+        pon = kon / denom
+        mu = lambda_eff * pon
+        var = lambda_eff * pon + (
+            lambda_eff ** 2) * kon * koff / (denom ** 2 * (denom + 1.0))
+        return {
+            "mean": mu,
+            "var": var,
+            "kon": kon,
+            "koff": koff,
+            "ksyn": ksyn,
+            "pon": pon,
+            "pi": torch.zeros_like(mu),
+        }
+
+    def forward(self, model, x_input, x_obs, library_size):
+        if self.dropout_rate != 0:
+            return self._forward_with_dropout(model, x_input, x_obs, library_size)
+        return super().forward(model, x_input, x_obs, library_size)
+
+    def _forward_with_dropout(self, model, x_input, x_obs, library_size):
+        """Original BP3 technical-dropout path, kept behaviour-compatible."""
+        x_input.requires_grad_(True)
+        log_params = model(x_input)
+        log_kon, log_koff, log_ksyn = log_params[:, 0], log_params[:, 1], log_params[:, 2]
+
+        j_loss = (_calc_jacobian_norm(log_kon, x_input) +
+                  _calc_jacobian_norm(log_koff, x_input) +
+                  _calc_jacobian_norm(log_ksyn, x_input))
+        smooth_loss = self.smooth_lambda * j_loss
+
+        kon, koff, ksyn = torch.exp(log_kon), torch.exp(log_koff), torch.exp(log_ksyn)
+        lambda_eff = ksyn * (library_size / self.target_sum)
+        prob = self.integrator(kon, koff, lambda_eff, x_obs)
+
+        prob0 = self.integrator(kon, koff, lambda_eff, torch.zeros_like(x_obs))
+        if self.dropout_rate is None:
+            pon = kon / (kon + koff + 1e-10)
+            mu = lambda_eff * pon
+            logit_pi = (model.dropout_w[0]
+                        + model.dropout_w[1] * torch.log(library_size + 1.0)
+                        + model.dropout_w[2] * torch.log(mu + 1e-6))
+            pi = torch.sigmoid(logit_pi)
+            j_loss = j_loss + _calc_jacobian_norm(logit_pi, x_input)
+            smooth_loss = self.smooth_lambda * j_loss
+        else:
+            pi = torch.full_like(x_obs, float(self.dropout_rate))
+        prob = torch.where(x_obs == 0, pi + (1 - pi) * prob0, (1 - pi) * prob)
+
+        nll_loss = -torch.log(torch.clamp(prob, 1e-8, 1.0)).mean()
+        l2_loss = self.l2_lambda * (log_params ** 2).mean()
+        total_loss = nll_loss + l2_loss + smooth_loss
+        return total_loss, {
+            "total": total_loss,
+            "nll": nll_loss,
+            "l2": l2_loss,
+            "smooth": smooth_loss,
+        }
+
+
+class ZifBetaPoissonNLLLoss3(BetaPoissonNLLLoss3):
+    """ZBP3 loss: BP3 likelihood mixed with a learned zero-inflation gate.
+
+    P(X=0) = pi + (1-pi) P_BP(0); P(X=x>0) = (1-pi) P_BP(x).
+    """
+
+    def __init__(self, l2_lambda=1e-4, smooth_lambda=1e-4, target_sum=1e4):
+        super().__init__(l2_lambda=l2_lambda, smooth_lambda=smooth_lambda,
+                         target_sum=target_sum, dropout_rate=0)
+
+    def _log_prob_from_output(self, out, x_obs, library_size):
+        kon, koff, ksyn, lambda_eff = self._bp_parameters(out, library_size)
+        prob = self.integrator(kon, koff, lambda_eff, x_obs)
+        prob0 = self.integrator(kon, koff, lambda_eff, torch.zeros_like(x_obs))
+        log_bp = torch.log(torch.clamp(prob, 1e-8, 1.0))
+        log_bp0 = torch.log(torch.clamp(prob0, 1e-8, 1.0))
+
+        pi = torch.sigmoid(out[:, 3])
+        log_pi = torch.log(pi.clamp_min(1e-12))
+        log_1mpi = torch.log1p(-pi.clamp(max=1.0 - 1e-12))
+        log_zero = torch.logaddexp(log_pi, log_1mpi + log_bp0)
+        log_nonzero = log_1mpi + log_bp
+        log_prob = torch.where(x_obs == 0, log_zero, log_nonzero)
+        return torch.clamp(log_prob, min=_LOG_PROB_MIN, max=0.0)
+
+    def _moments_from_output(self, out, library_size):
+        kon, koff, ksyn, lambda_eff = self._bp_parameters(out, library_size)
+        denom = kon + koff + 1e-10
+        pon = kon / denom
+        mu_bp = lambda_eff * pon
+        var_bp = lambda_eff * pon + (
+            lambda_eff ** 2) * kon * koff / (denom ** 2 * (denom + 1.0))
+        pi = torch.sigmoid(out[:, 3])
+        one_minus_pi = (1.0 - pi).clamp_min(0.0)
+        mu = one_minus_pi * mu_bp
+        var = one_minus_pi * (var_bp + pi * mu_bp ** 2)
+        return {
+            "mean": mu,
+            "var": var,
+            "kon": kon,
+            "koff": koff,
+            "ksyn": ksyn,
+            "pon": pon,
+            "pi": pi,
+        }
+
+
+class NegativeBinomialNLLLoss2(_BaseParamNLLLoss):
+    """NB2 loss: NegativeBinomial(total_count=r, logits=log(b*lib/target_sum)).
+
+    Mean = r * b * lib / target_sum; variance = mean + mean^2 / r.
+    """
+
+    def __init__(self, eps=1e-8, l2_lambda=1e-4, smooth_lambda=1e-4, target_sum=1e4):
+        super().__init__(l2_lambda=l2_lambda, smooth_lambda=smooth_lambda,
+                         target_sum=target_sum)
+        self.eps = eps
+
+    def _nb_distribution(self, out, library_size):
+        r = torch.exp(out[:, 0])
+        b = torch.exp(out[:, 1])
+        adj_b = torch.clamp(b * (library_size / self.target_sum),
+                            min=self.eps, max=1e4)
+        nb = dist.NegativeBinomial(total_count=r, logits=torch.log(adj_b))
+        return r, b, adj_b, nb
+
+    def _log_prob_from_output(self, out, x_obs, library_size):
+        _, _, _, nb = self._nb_distribution(out, library_size)
+        log_prob = nb.log_prob(x_obs)
+        return torch.clamp(log_prob, min=_LOG_PROB_MIN, max=0.0)
+
+    def _moments_from_output(self, out, library_size):
+        r, b, adj_b, nb = self._nb_distribution(out, library_size)
+        return {
+            "mean": nb.mean,
+            "var": nb.variance,
+            "r": r,
+            "b": b,
+            "pi": torch.zeros_like(nb.mean),
+        }
+
+
+class ZifNegativeBinomialNLLLoss2(NegativeBinomialNLLLoss2):
+    """ZNB2 loss: NB2 likelihood mixed with a learned zero-inflation gate."""
+
+    def __init__(self, eps=1e-8, l2_lambda=1e-4, smooth_lambda=1e-4, target_sum=1e4):
+        super().__init__(eps=eps, l2_lambda=l2_lambda,
+                         smooth_lambda=smooth_lambda, target_sum=target_sum)
+
+    def _log_prob_from_output(self, out, x_obs, library_size):
+        _, _, _, nb = self._nb_distribution(out, library_size)
+        log_nb = nb.log_prob(x_obs)
+
+        pi = torch.sigmoid(out[:, 2])
+        log_pi = torch.log(pi.clamp_min(1e-12))
+        log_1mpi = torch.log1p(-pi.clamp(max=1.0 - 1e-12))
+        log_zero = torch.logaddexp(log_pi, log_1mpi + log_nb)
+        log_nonzero = log_1mpi + log_nb
+        log_prob = torch.where(x_obs == 0, log_zero, log_nonzero)
+        return torch.clamp(log_prob, min=_LOG_PROB_MIN, max=0.0)
+
+    def _moments_from_output(self, out, library_size):
+        r, b, adj_b, nb = self._nb_distribution(out, library_size)
+        mu_nb = nb.mean
+        var_nb = nb.variance
+        pi = torch.sigmoid(out[:, 2])
+        one_minus_pi = (1.0 - pi).clamp_min(0.0)
+        return {
+            "mean": one_minus_pi * mu_nb,
+            "var": one_minus_pi * (var_nb + pi * mu_nb ** 2),
+            "r": r,
+            "b": b,
+            "pi": pi,
+        }
 
 # -------------------- sckModel class --------------------
-class sckModel:
-    """High-level wrapper for the burstkin model.
+_MODEL_REGISTRY = {
+    "BP3": (BetaPoissonPredictor3, BetaPoissonNLLLoss3),
+    "ZBP3": (ZifBetaPoissonPredictor3, ZifBetaPoissonNLLLoss3),
+    "NB2": (NegativeBinomialPredictor2, NegativeBinomialNLLLoss2),
+    "ZNB2": (ZifNegativeBinomialPredictor2, ZifNegativeBinomialNLLLoss2),
+}
 
-    Manages the predictor (Predictor) and the loss function (Loss) together,
-    providing a consistent training/inference interface.
-    Uses the BP3 (Beta-Poisson 3-parameter) model.
+
+class sckModel:
+    """High-level wrapper for a burstkin model variant.
+
+    Selects one of four likelihoods, all sharing the same 26-feature input and
+    the same 26 -> 32 -> 32 -> 32 Softplus trunk:
+
+    * ``"BP3"``  -- Beta-Poisson, three kinetic parameters (kon, koff, ksyn).
+    * ``"NB2"``  -- negative binomial with mean r * b * lib / target_sum.
+    * ``"ZNB2"`` -- NB2 plus a learned zero-inflation gate.
+    * ``"ZBP3"`` -- BP3 plus a learned zero-inflation gate.
 
     Usage
     -----
-    >>> model = sckModel(input_dim=26)
-    >>> model.model     # PyTorch nn.Module → BetaPoissonPredictor3
-    >>> model.loss_fn   # Loss function → BetaPoissonNLLLoss3
+    >>> model = sckModel(name="ZBP3", input_dim=26)
+    >>> model.model     # PyTorch predictor
+    >>> model.loss_fn   # Matching likelihood + regularisation
 
     Parameters
     ----------
+    name : {"BP3", "NB2", "ZNB2", "ZBP3"}, default="BP3"
+        Model variant.
     input_dim : int, default=26
         Input feature dimension (matches the 26-dim local-neighborhood features).
     hidden_dim : int, default=32
@@ -422,30 +708,54 @@ class sckModel:
     target_sum : float, default=1e4
         Target sum for library-size normalization.
     l2_lambda : float, default=1e-4
-        L2 regularization coefficient.
+        L2 regularization coefficient (kinetic log-parameters).
     smooth_lambda : float, default=1e-4
         Jacobian smoothing coefficient.
+    dropout_rate : {0, None, float}, default=0
+        Only supported for BP3; retains the original technical-dropout path.
+        ZBP3/ZNB2 use their learned head gate instead.
     """
-    def __init__(self, input_dim: int = 26, hidden_dim: int = 32, target_sum: float = 1e4,
-                 l2_lambda: float = 1e-4, smooth_lambda: float = 1e-4, dropout_rate=0):
+
+    def __init__(self, name: str = "BP3", input_dim: int = 26, hidden_dim: int = 32,
+                 target_sum: float = 1e4, l2_lambda: float = 1e-4,
+                 smooth_lambda: float = 1e-4, dropout_rate=0):
+        # Backwards compatibility with the old ``sckModel(input_dim=...)`` positional form.
+        if isinstance(name, (int, np.integer)):
+            input_dim = int(name)
+            name = "BP3"
+        if name not in _MODEL_REGISTRY:
+            raise ValueError(
+                f"Unsupported model name: {name!r}. "
+                f"Choose from {sorted(_MODEL_REGISTRY)}.")
+        if dropout_rate != 0 and name != "BP3":
+            raise ValueError("dropout_rate is only supported for BP3; "
+                             "ZBP3/ZNB2 use their learned zero-inflation gate.")
+
+        self.name = name
         self.input_dim = input_dim
         self.hidden_dim = hidden_dim
         self.l2_lambda = l2_lambda
         self.smooth_lambda = smooth_lambda
         self.target_sum = target_sum
         self.dropout_rate = dropout_rate
-        self.loss_history = []    # Training loss history (list, converted to pd.DataFrame after training)
-        self.model = BetaPoissonPredictor3(input_dim, hidden_dim)
-        self.loss_fn = BetaPoissonNLLLoss3(
+        self.loss_history = []    # Training loss history, converted to pd.DataFrame after training
+
+        predictor_cls, loss_cls = _MODEL_REGISTRY[name]
+        self.model = predictor_cls(input_dim, hidden_dim)
+        loss_kwargs = dict(
             l2_lambda=self.l2_lambda,
+            smooth_lambda=self.smooth_lambda,
             target_sum=self.target_sum,
-            smooth_lambda=smooth_lambda,
-            dropout_rate=dropout_rate,
         )
+        if name == "BP3":
+            loss_kwargs["dropout_rate"] = dropout_rate
+        self.loss_fn = loss_cls(**loss_kwargs)
+        self.param_names = tuple(self.model.param_names)
+        self.has_zero_inflation = bool(self.model.has_zero_inflation)
 
     def __repr__(self):
         return (
-            f"sckModel(BP3, "
+            f"sckModel(name='{self.name}', "
             f"l2_lambda={self.l2_lambda}, "
             f"smooth_lambda={self.smooth_lambda}, "
             f"target_sum={self.target_sum}, "

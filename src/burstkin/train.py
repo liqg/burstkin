@@ -107,6 +107,7 @@ def create_stratified_groups(x, y, n_groups):
 
 def train(
     adata,
+    model_name="BP3",
     lr=3e-3,
     target_sum=None,
     min_nonzero_rate=0.01,
@@ -123,6 +124,7 @@ def train(
     min_pcnt=0.02,
     patience=40,
     dropout_rate=0,
+    train_cells=None,
 ):
     """Entry point for burstkin model training.
 
@@ -140,6 +142,8 @@ def train(
     ----------
     adata : AnnData
         Preprocessed data (must contain counts, neighbor_means, neighbor_indices, etc.).
+    model_name : {"BP3", "NB2", "ZNB2", "ZBP3"}, default="BP3"
+        Model variant selected through :class:`burstkin.models.sckModel`.
     lr : float, default=3e-3
         Adam optimizer learning rate.
     target_sum : float, optional
@@ -177,21 +181,44 @@ def train(
         expr_cell_pcnt < this value are excluded from training).
     patience : int, default=40
         Patience (number of epochs) for early stopping.
+    train_cells : array-like of int, optional
+        Indices of cells that may be sampled during training. If None, all
+        cells are used (the historical behaviour). Held-out cells should be
+        excluded here and used only for evaluation.
 
     Returns
     -------
     model : sckModel
         Trained model, containing:
-        - model.model: trained BetaPoissonPredictor3
+        - model.model: trained predictor (BetaPoissonPredictor3 by default)
         - model.loss_history: pd.DataFrame with the loss record for each step
     """
+    # Backwards compatibility with the old positional signature train(adata, lr).
+    if isinstance(model_name, (int, float)) and not isinstance(model_name, bool):
+        lr = float(model_name)
+        model_name = "BP3"
+
     device = device if device is not None else get_device()
-    target_batch_size = n_genes * n_cells 
-    
+    target_batch_size = n_genes * n_cells
+
+    if train_cells is None:
+        train_cell_indices = None
+        n_train_cells = adata.n_obs
+    else:
+        train_cell_indices = np.asarray(train_cells, dtype=np.int64)
+        if train_cell_indices.ndim != 1:
+            raise ValueError("train_cells must be a 1-D array of cell indices")
+        if train_cell_indices.size == 0:
+            raise ValueError("train_cells must not be empty")
+        if train_cell_indices.min() < 0 or train_cell_indices.max() >= adata.n_obs:
+            raise ValueError("train_cells contains an out-of-range cell index")
+        n_train_cells = train_cell_indices.size
+
     if target_sum is None:
         # target_sum = np.percentile(adata.obs['library_size'], 75)
         target_sum = np.median(adata.obs['library_size'])
-    model = sckModel(l2_lambda=l2_lambda, smooth_lambda=smooth_lambda, target_sum=target_sum,
+    model = sckModel(name=model_name, l2_lambda=l2_lambda,
+                     smooth_lambda=smooth_lambda, target_sum=target_sum,
                      dropout_rate=dropout_rate)
         
     model.model = model.model.to(device)
@@ -217,9 +244,11 @@ def train(
     max_steps_per_super_epoch = math.ceil(len(all_genes_idx) / n_gene_groups)
 
     print("\n--- Training configuration ---")
+    print(f"Model: {model.name}")
     print(f"Total training epoch limit: {max_epochs}")
     print(f"Steps per Super-Epoch: {max_steps_per_super_epoch}")
     print(f"Target Batch Size: {target_batch_size}")
+    print(f"Training cells: {n_train_cells} / {adata.n_obs}")
 
     super_epoch = 0
     current_epoch = 0 
@@ -278,9 +307,17 @@ def train(
             
             for gene_idx_in_batch, g in enumerate(current_genes):
                 
-                # Cell sampling: use cutoff_sampling
+                # Cell sampling: use cutoff_sampling, restricted to train_cells
                 try:
-                    cell_indices = cutoff_sampling(adata.layers["neighbor_means"][:, g].flatten(), 10, n_cells)
+                    if train_cell_indices is None:
+                        sampling_values = adata.layers["neighbor_means"][:, g].flatten()
+                        cell_indices = cutoff_sampling(sampling_values, 10, n_cells)
+                    else:
+                        sampling_values = np.asarray(
+                            adata.layers["neighbor_means"][train_cell_indices, g]
+                        ).flatten()
+                        sampled_positions = cutoff_sampling(sampling_values, 10, n_cells)
+                        cell_indices = train_cell_indices[sampled_positions]
                 except NameError:
                     print("Error: cutoff_sampling definition missing.")
                     return model

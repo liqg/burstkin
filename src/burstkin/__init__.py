@@ -24,6 +24,8 @@ __version__ = "0.1.0"
 from .utils import get_device, set_global_seed
 from .data import (read_cellranger_h5, read_cellranger_3files, preprocess_data,
                    reclust, subset_feature_neighbors)
+from .models import (sckModel, BetaPoissonPredictor3, ZifBetaPoissonPredictor3,
+                     NegativeBinomialPredictor2, ZifNegativeBinomialPredictor2)
 from .train import train
 from .predict import predict
 from .simulate import simulate_nb2, simulate_bp3
