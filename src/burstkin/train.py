@@ -107,7 +107,6 @@ def create_stratified_groups(x, y, n_groups):
 
 def train(
     adata,
-    model_name="BP3",
     lr=3e-3,
     target_sum=None,
     min_nonzero_rate=0.01,
@@ -125,6 +124,8 @@ def train(
     patience=40,
     dropout_rate=0,
     train_cells=None,
+    *,
+    model_name="BP3",
 ):
     """Entry point for burstkin model training.
 
@@ -142,8 +143,6 @@ def train(
     ----------
     adata : AnnData
         Preprocessed data (must contain counts, neighbor_means, neighbor_indices, etc.).
-    model_name : {"BP3", "NB2", "ZNB2", "ZBP3"}, default="BP3"
-        Model variant selected through :class:`burstkin.models.sckModel`.
     lr : float, default=3e-3
         Adam optimizer learning rate.
     target_sum : float, optional
@@ -185,6 +184,9 @@ def train(
         Indices of cells that may be sampled during training. If None, all
         cells are used (the historical behaviour). Held-out cells should be
         excluded here and used only for evaluation.
+    model_name : {"BP3", "NB2", "ZNB2", "ZBP3"}, default="BP3"
+        Keyword-only model variant selected through :class:`burstkin.models.sckModel`.
+        The default keeps the historical BP3 behaviour.
 
     Returns
     -------
@@ -193,11 +195,6 @@ def train(
         - model.model: trained predictor (BetaPoissonPredictor3 by default)
         - model.loss_history: pd.DataFrame with the loss record for each step
     """
-    # Backwards compatibility with the old positional signature train(adata, lr).
-    if isinstance(model_name, (int, float)) and not isinstance(model_name, bool):
-        lr = float(model_name)
-        model_name = "BP3"
-
     device = device if device is not None else get_device()
     target_batch_size = n_genes * n_cells
 
