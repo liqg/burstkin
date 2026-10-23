@@ -7,9 +7,48 @@ import torch
 import numba as nb
 from joblib import Parallel, delayed
 
+from .features import (PointFeatureExtractor, get_feature_extractor,
+                       feature_name_from_extractor, feature_name_from_input_dim)
+
+
+# -------------------- 0. Feature-set resolution --------------------
+def _resolve_feature_extractor(model_obj, feature_extractor_cls=None):
+    """Resolve which feature extractor to use for prediction.
+
+    Precedence: explicit argument > checkpoint metadata (``feature_name``) >
+    model input dimension (26 -> V1, 31 -> V3).  Legacy checkpoints therefore
+    keep using V1, while new BP3D checkpoints automatically use V3.
+    """
+    model = getattr(model_obj, "model", model_obj)
+    if feature_extractor_cls is not None:
+        extractor_cls = get_feature_extractor(feature_extractor_cls)
+    else:
+        feature_name = getattr(model_obj, "feature_name", None)
+        if feature_name is None:
+            feature_name = getattr(model, "feature_name", None)
+        if feature_name is not None:
+            extractor_cls = get_feature_extractor(feature_name)
+        else:
+            model_dim = getattr(model, "input_dim", None)
+            if model_dim is None:
+                extractor_cls = PointFeatureExtractor
+            else:
+                extractor_cls = get_feature_extractor(
+                    feature_name_from_input_dim(model_dim))
+
+    ext_dim = getattr(extractor_cls, "n_features", None)
+    model_dim = getattr(model, "input_dim", None)
+    if ext_dim is not None and model_dim is not None and int(ext_dim) != int(model_dim):
+        raise ValueError(
+            f"Feature extractor {feature_name_from_extractor(extractor_cls)!r} "
+            f"produces {ext_dim} dims but model expects {model_dim}.")
+    return extractor_cls
+
+
 # -------------------- 1. Child-process task function --------------------
 def _predict_gene_chunk_task(adata_ref, gene_indices, model_cpu, param_names,
-                             has_zero_inflation, batch_size, num_threads):
+                             has_zero_inflation, batch_size, num_threads,
+                             feature_extractor_cls=PointFeatureExtractor):
     """Predict parameters for one group of genes in a single process.
 
     Parameters
@@ -40,9 +79,16 @@ def _predict_gene_chunk_task(adata_ref, gene_indices, model_cpu, param_names,
     # Explicitly limit the number of Numba threads as configured
     nb.set_num_threads(num_threads)
 
-    # Locally initialize the extractor
-    from .features import PointFeatureExtractor
-    extractor = PointFeatureExtractor(adata_ref)
+    # Locally initialize the extractor (V1: 26 dims, V3: 31 dims).
+    if feature_extractor_cls is None:
+        feature_extractor_cls = PointFeatureExtractor
+    extractor = feature_extractor_cls(adata_ref)
+    ext_dim = getattr(extractor, "n_features", None)
+    model_dim = getattr(model_cpu, "input_dim", None)
+    if ext_dim is not None and model_dim is not None and int(ext_dim) != int(model_dim):
+        raise ValueError(
+            f"Feature extractor produces {ext_dim} dims but model expects "
+            f"{model_dim}.")
 
     n_cells = adata_ref.n_obs
     chunk_results = []
@@ -72,7 +118,9 @@ def _predict_gene_chunk_task(adata_ref, gene_indices, model_cpu, param_names,
     return chunk_results
 
 # -------------------- 2. Unified prediction entry point --------------------
-def predict(adata, model_obj, all_genes=None, n_jobs=None, batch_size=16384):
+def predict(adata, model_obj, all_genes=None, n_jobs=None, batch_size=16384,
+            feature_extractor_cls=None, use_fast=True, fast_block=64,
+            fast_threads=None):
     """Predict burst parameters for all genes/cells and store them in adata.layers.
 
     Uses a two-level parallel strategy:
@@ -92,23 +140,61 @@ def predict(adata, model_obj, all_genes=None, n_jobs=None, batch_size=16384):
         Number of Joblib parallel processes. If None, computed automatically from CPU core count.
     batch_size : int, default=16384
         Number of cells per inference batch.
+    feature_extractor_cls : {"v1", "v3"} or extractor class, optional
+        Feature set used at inference.  If omitted it is taken from the
+        checkpoint metadata (``model_obj.feature_name``) or inferred from the
+        model input dimension (26 -> V1, 31 -> V3).  This keeps legacy BP3
+        checkpoints on V1 and routes BP3D checkpoints to V3 automatically.
+    use_fast : bool, default=True
+        Use the block-wise fused kernel (:mod:`burstkin.fast_predict`).  The
+        fast path supports all eight registered predictors (BP3, ZBP3, BP3D,
+        ZBP3D, NB2, ZNB2, NB2D, ZNB2D) with V1 (26) or V3 (31) features and
+        ``hidden_dim=32``.  Other models, custom feature dimensions or missing
+        KNN layers fall back to the gene-parallel path with a printed reason
+        (see ``fast_predict.support_status``).  The feature extractor follows
+        the same precedence as the production path (explicit > checkpoint
+        metadata > input dimension).
+    fast_block : int, default=64
+        Genes per tile in the fast path.
+    fast_threads : int, optional
+        Numba threads for the fast path (default: half the logical CPUs).
 
     Returns
     -------
     adata : AnnData
         adata with model-specific parameter layers added:
 
-        - BP3:  ``kon``, ``koff``, ``ksyn``
-        - ZBP3: ``kon``, ``koff``, ``ksyn``, ``zi_pi``
-        - NB2:  ``r``, ``b``
-        - ZNB2: ``r``, ``b``, ``zi_pi``
+        - BP3/BP3D: ``kon``, ``koff``, ``ksyn``
+        - ZBP3/ZBP3D: ``kon``, ``koff``, ``ksyn``, ``zi_pi``
+        - NB2/NB2D:  ``r``, ``b``
+        - ZNB2/ZNB2D: ``r``, ``b``, ``zi_pi``
 
-        For BP3/ZBP3, burst frequency = (kon * koff) / (kon + koff) and
-        burst size = ksyn / koff. For NB2/ZNB2, the likelihood uses
-        mean = r * b * lib / target_sum and variance = mean + mean^2 / r;
-        r and b are reported under their own parameterisation and should not
-        be equated to BP3's kon/koff/ksyn.
+        For BP3/BP3D/ZBP3/ZBP3D, burst frequency = (kon * koff) / (kon + koff)
+        and burst size = ksyn / koff. For BP3D/ZBP3D these are analytically
+        identical to the head's F and B outputs. For NB2/NB2D/ZNB2/ZNB2D, the
+        likelihood uses mean = r * b * lib / target_sum and
+        variance = mean + mean^2 / r; r and b are reported under their own
+        parameterisation and should not be equated to BP3's kon/koff/ksyn.
     """
+    feature_extractor_cls = _resolve_feature_extractor(
+        model_obj, feature_extractor_cls)
+
+    if use_fast:
+        from .fast_predict import support_status, predict_fast
+        supported, reason = support_status(
+            adata, model_obj, feature_extractor_cls)
+        if supported:
+            out = predict_fast(adata, model_obj, all_genes=all_genes,
+                               block=fast_block, n_threads=fast_threads,
+                               feature_extractor_cls=feature_extractor_cls)
+            for key, mat in out.items():
+                adata.layers[key] = mat
+            _add_dropout_layer(adata, model_obj)
+            print("--- Prediction complete ---")
+            return adata
+        print(f"[predict] fast path not applicable: {reason}; "
+              "using gene-parallel path")
+
     total_cores = os.cpu_count() or 1
     n_cells = adata.n_obs
 
@@ -138,7 +224,7 @@ def predict(adata, model_obj, all_genes=None, n_jobs=None, batch_size=16384):
     results_nested = Parallel(n_jobs=n_jobs, backend="loky")(
         delayed(_predict_gene_chunk_task)(
             adata, chunk, model_cpu, param_names, has_zero_inflation,
-            batch_size, threads_per_gene
+            batch_size, threads_per_gene, feature_extractor_cls
         ) for chunk in gene_chunks
     )
 
@@ -151,22 +237,27 @@ def predict(adata, model_obj, all_genes=None, n_jobs=None, batch_size=16384):
             full_mat[:, r["gene_idx"]] = r[key]
         adata.layers[key] = full_mat
 
-    # If dropout is enabled, output a dropout probability layer (for downstream reporting/correction)
-    dr = getattr(model_obj, "dropout_rate", 0)
-    if dr != 0:
-        kon_l = np.asarray(adata.layers["kon"], dtype=np.float32)
-        koff_l = np.asarray(adata.layers["koff"], dtype=np.float32)
-        ksyn_l = np.asarray(adata.layers["ksyn"], dtype=np.float32)
-        lib = np.asarray(adata.obs["library_size"], dtype=np.float32)[:, None]
-        mu = ksyn_l * (lib / model_obj.target_sum) * kon_l / (kon_l + koff_l + 1e-10)
-        if dr is None:
-            w = model_obj.model.dropout_w.detach().cpu().numpy()
-            logit_pi = w[0] + w[1] * np.log(lib + 1.0) + w[2] * np.log(mu + 1e-6)
-            pi = 1.0 / (1.0 + np.exp(-logit_pi))
-        else:
-            pi = np.full_like(mu, float(dr))
-        adata.layers["dropout"] = pi.astype(np.float32)
+    _add_dropout_layer(adata, model_obj)
 
     print(f"--- Prediction complete ---")
     return adata
+
+
+def _add_dropout_layer(adata, model_obj):
+    """Append the optional dropout-probability layer (BP3 dropout path)."""
+    dr = getattr(model_obj, "dropout_rate", 0)
+    if dr == 0:
+        return
+    kon_l = np.asarray(adata.layers["kon"], dtype=np.float32)
+    koff_l = np.asarray(adata.layers["koff"], dtype=np.float32)
+    ksyn_l = np.asarray(adata.layers["ksyn"], dtype=np.float32)
+    lib = np.asarray(adata.obs["library_size"], dtype=np.float32)[:, None]
+    mu = ksyn_l * (lib / model_obj.target_sum) * kon_l / (kon_l + koff_l + 1e-10)
+    if dr is None:
+        w = model_obj.model.dropout_w.detach().cpu().numpy()
+        logit_pi = w[0] + w[1] * np.log(lib + 1.0) + w[2] * np.log(mu + 1e-6)
+        pi = 1.0 / (1.0 + np.exp(-logit_pi))
+    else:
+        pi = np.full_like(mu, float(dr))
+    adata.layers["dropout"] = pi.astype(np.float32)
 

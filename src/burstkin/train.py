@@ -8,8 +8,13 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 from joblib import Parallel, delayed
 import random
 from .utils import cutoff_sampling, get_device
-from .features import PointFeatureExtractor
-from .models import sckModel
+from .features import get_feature_extractor, feature_name_from_extractor
+from .models import sckModel, DIRECT_MODEL_NAMES, PRIOR_MODEL_NAMES
+
+# New training runs default to the validated BP3D + V3 configuration.  The B
+# prior is off by default (DEFAULT_LOSS_KWARGS).
+DEFAULT_MODEL_NAME = "BP3D"
+DEFAULT_FEATURE_SET = "v3"
 
 # -------------------- Early stopping --------------------
 class EarlyStopper:
@@ -125,7 +130,13 @@ def train(
     dropout_rate=0,
     train_cells=None,
     *,
-    model_name="BP3",
+    model_name=None,
+    feature_extractor=None,
+    loss_kwargs=None,
+    prior_b_weight=None,
+    prior_b_mean=None,
+    prior_b_sd=None,
+    input_dim=None,
 ):
     """Entry point for burstkin model training.
 
@@ -135,8 +146,8 @@ def train(
     - Inner (Step/Mini-Epoch): train each gene group in turn. Within each step:
       1. Draw n_genes genes from the current gene set
       2. Draw n_cells cells per gene using cutoff_sampling
-      3. Extract 26-dim features using PointFeatureExtractor
-      4. Compute Beta-Poisson NLL + Jacobian regularization loss
+      3. Extract 26-dim (V1) or 31-dim (V3) features
+      4. Compute the selected model's NLL + regularisation loss
       5. Update via gradient accumulation
 
     Parameters
@@ -184,15 +195,33 @@ def train(
         Indices of cells that may be sampled during training. If None, all
         cells are used (the historical behaviour). Held-out cells should be
         excluded here and used only for evaluation.
-    model_name : {"BP3", "NB2", "ZNB2", "ZBP3"}, default="BP3"
+    model_name : {"BP3", "BP3D", "ZBP3", "ZBP3D", "NB2", "ZNB2", "NB2D", "ZNB2D"}, default="BP3D"
         Keyword-only model variant selected through :class:`burstkin.models.sckModel`.
-        The default keeps the historical BP3 behaviour.
+        The default is the validated BP3D direct-axis head.  Pass ``"BP3"``
+        explicitly to reproduce the historical 26-feature, no-prior model.
+    feature_extractor : {"v1", "v3"} or extractor class, default="v3" for D models
+        Feature set.  ``"v1"`` is the original 26-dim extractor; ``"v3"`` adds
+        zero fraction, Fano, CV^2, skewness and excess kurtosis (31 dims).
+        When omitted, the four direct models (BP3D/ZBP3D/NB2D/ZNB2D) use
+        ``"v3"`` and the legacy models use ``"v1"``.
+    loss_kwargs : dict, optional
+        Extra loss arguments forwarded to :class:`sckModel`.  For BP3D and
+        ZBP3D the defaults are ``prior_b_mean=log(0.3)``, ``prior_b_sd=1.0``
+        and ``prior_b_weight=0.0`` (prior off).
+    prior_b_weight, prior_b_mean, prior_b_sd : float, optional
+        Convenience overrides for the Gaussian prior on ``log B`` in BP3D and
+        ZBP3D (weight, mean and standard deviation; natural-log units).
+        NB2D/ZNB2D have no prior.
+    input_dim : int, optional
+        Explicit input dimension.  Must agree with the extractor's
+        ``n_features`` when provided.
 
     Returns
     -------
     model : sckModel
         Trained model, containing:
-        - model.model: trained predictor (BetaPoissonPredictor3 by default)
+        - model.model: trained predictor (DirectBurstPredictor3 by default)
+        - model.feature_name / model.input_dim: feature metadata for prediction
         - model.loss_history: pd.DataFrame with the loss record for each step
     """
     device = device if device is not None else get_device()
@@ -214,10 +243,42 @@ def train(
     if target_sum is None:
         # target_sum = np.percentile(adata.obs['library_size'], 75)
         target_sum = np.median(adata.obs['library_size'])
-    model = sckModel(name=model_name, l2_lambda=l2_lambda,
+
+    # --- Model / feature defaults and loss overrides ---
+    if model_name is None:
+        model_name = DEFAULT_MODEL_NAME
+    if feature_extractor is None:
+        feature_extractor = (DEFAULT_FEATURE_SET
+                             if model_name in DIRECT_MODEL_NAMES else "v1")
+    extractor_cls = get_feature_extractor(feature_extractor)
+    feature_name = feature_name_from_extractor(extractor_cls)
+    extractor_dim = int(getattr(extractor_cls, "n_features", 26))
+    if input_dim is not None and int(input_dim) != extractor_dim:
+        raise ValueError(
+            f"input_dim={input_dim} does not match feature set "
+            f"{feature_name!r} ({extractor_dim} dims).")
+    input_dim = extractor_dim
+
+    loss_kwargs = dict(loss_kwargs or {})
+    prior_overrides = {
+        "prior_b_weight": prior_b_weight,
+        "prior_b_mean": prior_b_mean,
+        "prior_b_sd": prior_b_sd,
+    }
+    for key, value in prior_overrides.items():
+        if value is not None:
+            if model_name not in PRIOR_MODEL_NAMES:
+                raise ValueError(
+                    f"{key} is only supported by model_name in "
+                    f"{list(PRIOR_MODEL_NAMES)} (got {model_name!r}).")
+            loss_kwargs[key] = float(value)
+
+    model = sckModel(name=model_name, input_dim=input_dim,
+                     l2_lambda=l2_lambda,
                      smooth_lambda=smooth_lambda, target_sum=target_sum,
-                     dropout_rate=dropout_rate)
-        
+                     dropout_rate=dropout_rate, loss_kwargs=loss_kwargs,
+                     feature_name=feature_name)
+
     model.model = model.model.to(device)
     optimizer = torch.optim.Adam(model.model.parameters(), lr=lr, weight_decay=1e-4)
     
@@ -242,6 +303,7 @@ def train(
 
     print("\n--- Training configuration ---")
     print(f"Model: {model.name}")
+    print(f"Features: {model.feature_name} ({model.input_dim}-dim)")
     print(f"Total training epoch limit: {max_epochs}")
     print(f"Steps per Super-Epoch: {max_steps_per_super_epoch}")
     print(f"Target Batch Size: {target_batch_size}")
@@ -253,7 +315,7 @@ def train(
     neighbor_indices = adata.uns['neighbor_indices']
     neighbor_distances = adata.uns['neighbor_distances']
 
-    extractor = PointFeatureExtractor(adata)
+    extractor = extractor_cls(adata)
     # List used to store the history records
     history_list = []
     early_stopped = False
@@ -370,21 +432,21 @@ def train(
             # --- Step 3: gradient accumulation loop ---
             ACCUMULATION_STEPS_ACTUAL = math.ceil(actual_batch_size / gpu_batch_size)
 
-            step_losses = {"total": 0.0, "nll": 0.0, "l2": 0.0, "smooth": 0.0}
+            step_losses = {}
             for j in range(0, actual_batch_size, gpu_batch_size):
                 end_j = min(j + gpu_batch_size, actual_batch_size)
-                
+
                 # Slice data and convert to Tensor
                 features = torch.from_numpy(features_np_full[j:end_j]).float().to(device)
                 x_obs = torch.from_numpy(x_obs_np_full[j:end_j]).float().to(device)
                 library_size = torch.from_numpy(library_size_np_full[j:end_j]).float().to(device)
-                
+
                 loss, loss_components = model.loss_fn(model.model, features, x_obs, library_size)
-                
-                # Accumulate the loss components
-                for k in step_losses.keys():
-                    step_losses[k] += loss_components[k].item()                
-                
+
+                # Accumulate every component reported by the selected loss.
+                for k, v in loss_components.items():
+                    step_losses[k] = step_losses.get(k, 0.0) + float(v.item())
+
                 (loss / ACCUMULATION_STEPS_ACTUAL).backward()
                 total_loss += loss.item()
                 total_batches_processed += 1
@@ -398,22 +460,22 @@ def train(
             if total_batches_processed > 0:
                 avg_loss = {k: v / total_batches_processed for k, v in step_losses.items()}
                 total_val = avg_loss["total"]
-                
-                # Build the record for this row
+
+                # Build the record for this row.  The optional "prior" component
+                # is present only for models that use it (currently BP3D).
                 record = {
                     "epoch": current_epoch + 1,
                     "super_epoch": super_epoch + 1,
                     "step": step + 1,
-                    "loss_total": avg_loss["total"],
-                    "loss_nll": avg_loss["nll"],
-                    "loss_l2": avg_loss["l2"],
-                    "loss_smooth": avg_loss["smooth"],
-                    # Compute proportions (%)
-                    "pcnt_nll": (avg_loss["nll"] / total_val) * 100,
-                    "pcnt_l2": (avg_loss["l2"] / total_val) * 100,
-                    "pcnt_smooth": (avg_loss["smooth"] / total_val) * 100,
-                    "lr": optimizer.param_groups[0]['lr']
                 }
+                for name in ("total", "nll", "l2", "smooth", "prior"):
+                    if name in avg_loss:
+                        record[f"loss_{name}"] = avg_loss[name]
+                for name in ("nll", "l2", "smooth", "prior"):
+                    if name in avg_loss:
+                        record[f"pcnt_{name}"] = (
+                            (avg_loss[name] / total_val) * 100 if total_val else 0.0)
+                record["lr"] = optimizer.param_groups[0]['lr']
                 history_list.append(record)
                 avg_step_loss = avg_loss["total"] # used for early stopping check
             else:

@@ -387,8 +387,51 @@ class ZifNegativeBinomialPredictor2(_BurstKinPredictor):
         logit_pi = raw[:, 2]
         return torch.stack([log_r, log_b, logit_pi], dim=1)
 
+
+# NB2D/ZNB2D reuse the physical (r, b) heads above; only the loss
+# regularisation axes change (log mu_norm, log r instead of log r, log b).
+# The subclasses exist so that checkpoints and reprs name the variant.
+class DirectNegativeBinomialPredictor2(NegativeBinomialPredictor2):
+    """NB2D predictor: same physical head ``[log r, log b]`` as NB2.
+
+    ``mu_norm = r * b`` is the mean at ``target_sum``.  The direct loss
+    regularises ``log mu_norm`` and ``log r`` rather than ``log r`` and
+    ``log b``; the likelihood is identical to NB2.
+    """
+
+    direct_names = ("mu", "r")
+
+
+class ZifDirectNegativeBinomialPredictor2(ZifNegativeBinomialPredictor2):
+    """ZNB2D predictor: same ``[log r, log b, logit pi]`` head as ZNB2."""
+
+    direct_names = ("mu", "r", "pi")
+
 # -------------------- Loss functions --------------------
 _LOG_PROB_MIN = math.log(1e-8)
+
+# Reference values for the optional BP3D burst-size prior (natural log units).
+# ln(0.3) = -1.20397...; the rounded -1.204 keeps the validated runs reproducible.
+# The prior is OFF by default; pass prior_b_weight explicitly (e.g. 0.02) to enable.
+PRIOR_B_MEAN = -1.204
+PRIOR_B_SD = 1.0
+PRIOR_B_WEIGHT = 0.0
+
+# Model-specific loss overrides applied when ``loss_kwargs`` is not supplied.
+# The B prior is off by default for both direct BP models; it remains available
+# by passing ``prior_b_weight`` explicitly (e.g. 0.02).
+DEFAULT_LOSS_KWARGS = {
+    "BP3D": {
+        "prior_b_mean": PRIOR_B_MEAN,
+        "prior_b_sd": PRIOR_B_SD,
+        "prior_b_weight": 0.0,
+    },
+    "ZBP3D": {
+        "prior_b_mean": PRIOR_B_MEAN,
+        "prior_b_sd": PRIOR_B_SD,
+        "prior_b_weight": 0.0,
+    },
+}
 
 
 def _calc_jacobian_norm(output, inputs):
@@ -671,25 +714,390 @@ class ZifNegativeBinomialNLLLoss2(NegativeBinomialNLLLoss2):
             "pi": pi,
         }
 
+
+class DirectNegativeBinomialNLLLoss2(NegativeBinomialNLLLoss2):
+    """NB2D loss: NB2 likelihood with direct-axis regularisation.
+
+    The observation likelihood is identical to :class:`NegativeBinomialNLLLoss2`
+    (``mean = r * b * lib / target_sum``; ``var = mean + mean**2 / r``).
+    L2 and Jacobian smoothing act on ``log mu_norm = log(r * b)`` and
+    ``log r`` instead of ``log r`` and ``log b``.  There is no B prior.
+    """
+
+    @staticmethod
+    def _direct_from_output(out):
+        """Recover (log mu_norm, log r) from the physical outputs."""
+        log_mu_norm = out[:, 0] + out[:, 1]   # log(r * b)
+        log_r = out[:, 0]
+        return log_mu_norm, log_r
+
+    def _regularisation_terms(self, model, out, x_input):
+        regs = list(self._direct_from_output(out))
+        j_loss = sum(_calc_jacobian_norm(r, x_input) for r in regs)
+        smooth_loss = self.smooth_lambda * j_loss
+        l2_loss = self.l2_lambda * sum(
+            (r ** 2).mean() for r in regs) / len(regs)
+        return l2_loss, smooth_loss
+
+    def forward(self, model, x_input, x_obs, library_size):
+        x_input.requires_grad_(True)
+        out = model(x_input)
+        l2_loss, smooth_loss = self._regularisation_terms(
+            model, out, x_input)
+        log_prob = self._log_prob_from_output(out, x_obs, library_size)
+        nll_loss = -log_prob.mean()
+        total_loss = nll_loss + l2_loss + smooth_loss
+        return total_loss, {
+            "total": total_loss,
+            "nll": nll_loss,
+            "l2": l2_loss,
+            "smooth": smooth_loss,
+        }
+
+
+class ZifDirectNegativeBinomialNLLLoss2(ZifNegativeBinomialNLLLoss2):
+    """ZNB2D loss: ZNB2 likelihood with direct-axis regularisation.
+
+    The likelihood and gate are exactly those of :class:`ZNB2`.  L2 and
+    Jacobian smoothing act on ``log mu_norm = log(r * b)`` and ``log r``; the
+    gate logit contributes to the Jacobian only and is not L2-penalised.
+    There is no B prior.
+    """
+
+    _direct_from_output = staticmethod(
+        DirectNegativeBinomialNLLLoss2._direct_from_output)
+
+    def _regularisation_terms(self, model, out, x_input):
+        regs = list(self._direct_from_output(out))
+        j_loss = sum(_calc_jacobian_norm(r, x_input) for r in regs)
+        j_loss = j_loss + _calc_jacobian_norm(out[:, model.n_params], x_input)
+        smooth_loss = self.smooth_lambda * j_loss
+        l2_loss = self.l2_lambda * sum(
+            (r ** 2).mean() for r in regs) / len(regs)
+        return l2_loss, smooth_loss
+
+    def forward(self, model, x_input, x_obs, library_size):
+        x_input.requires_grad_(True)
+        out = model(x_input)
+        l2_loss, smooth_loss = self._regularisation_terms(
+            model, out, x_input)
+        log_prob = self._log_prob_from_output(out, x_obs, library_size)
+        nll_loss = -log_prob.mean()
+        total_loss = nll_loss + l2_loss + smooth_loss
+        return total_loss, {
+            "total": total_loss,
+            "nll": nll_loss,
+            "l2": l2_loss,
+            "smooth": smooth_loss,
+        }
+
+# -------------------- Direct-parameterisation variant --------------------
+class DirectBurstPredictor3(_BurstKinPredictor):
+    r"""BP3 predictor with a physically interpretable ``(F, B, p_on)`` head.
+
+    The three raw head outputs are exactly the quantities used by the
+    downstream readouts:
+
+        [0] log F     burst frequency, F = kon*koff/(kon+koff)
+        [1] log B     burst size,      B = ksyn/koff
+        [2] logit p   on-probability,  p = kon/(kon+koff)
+
+    ``kon``, ``koff`` and ``ksyn`` are reconstructed analytically:
+
+        kon = F/(1-p),   koff = F/p,   ksyn = B*koff
+
+    so the Beta-Poisson likelihood is unchanged; only the optimisation
+    geometry differs.  Because ``mu = F*B`` (at ``target_sum``) is derived,
+    no single free output can absorb the expression level on its own.
+    """
+
+    n_params = 3
+    has_zero_inflation = False
+    param_names = ("kon", "koff", "ksyn")
+    direct_names = ("F", "B", "pon")
+
+    def _init_head_bias(self):
+        nn.init.constant_(self.head.bias[0], 0.26)   # log F ~= 1.3
+        nn.init.constant_(self.head.bias[1], -1.20)  # log B ~= 0.3
+        nn.init.constant_(self.head.bias[2], -0.85)  # p_on ~= 0.30
+
+    def forward(self, x):
+        raw = self._raw(x)
+        log_f = torch.clamp(raw[:, 0], min=_LOG_PARAM_MIN, max=_LOG_PARAM_MAX)
+        log_b = torch.clamp(raw[:, 1], min=_LOG_PARAM_MIN, max=_LOG_PARAM_MAX)
+        # Keep p_on strictly inside (0, 1): both kon and koff must be finite.
+        logit_pon = torch.clamp(raw[:, 2], min=-12.0, max=12.0)
+        pon = torch.sigmoid(logit_pon).clamp(min=1e-5, max=1.0 - 1e-5)
+        log_kon = log_f - torch.log1p(-pon)
+        log_koff = log_f - torch.log(pon)
+        log_ksyn = log_b + log_koff
+        return torch.stack([
+            torch.clamp(log_kon, _LOG_PARAM_MIN, _LOG_PARAM_MAX),
+            torch.clamp(log_koff, _LOG_PARAM_MIN, _LOG_PARAM_MAX),
+            torch.clamp(log_ksyn, _LOG_PARAM_MIN, _LOG_PARAM_MAX),
+        ], dim=1)
+
+
+class ZifDirectBurstPredictor3(DirectBurstPredictor3):
+    """ZBP3D predictor: direct physical head plus a learned zero-inflation gate.
+
+    Columns: [log(kon), log(koff), log(ksyn), logit(pi)].  The ``(F, B, p_on)``
+    head is exactly the BP3D head; the extra gate is identical to ZBP3.  Only
+    the loss regularisation axes differ between BP3D and ZBP3D.
+    """
+
+    has_zero_inflation = True
+    direct_names = ("F", "B", "pon")
+
+    def _init_head_bias(self):
+        nn.init.constant_(self.head.bias[0], 0.26)   # log F ~= 1.3
+        nn.init.constant_(self.head.bias[1], -1.20)  # log B ~= 0.3
+        nn.init.constant_(self.head.bias[2], -0.85)  # p_on ~= 0.30
+        nn.init.constant_(self.head.bias[3], -2.0)   # pi ~= 0.12
+
+    def forward(self, x):
+        raw = self._raw(x)
+        log_f = torch.clamp(raw[:, 0], min=_LOG_PARAM_MIN, max=_LOG_PARAM_MAX)
+        log_b = torch.clamp(raw[:, 1], min=_LOG_PARAM_MIN, max=_LOG_PARAM_MAX)
+        logit_pon = torch.clamp(raw[:, 2], min=-12.0, max=12.0)
+        pon = torch.sigmoid(logit_pon).clamp(min=1e-5, max=1.0 - 1e-5)
+        log_kon = log_f - torch.log1p(-pon)
+        log_koff = log_f - torch.log(pon)
+        log_ksyn = log_b + log_koff
+        return torch.stack([
+            torch.clamp(log_kon, _LOG_PARAM_MIN, _LOG_PARAM_MAX),
+            torch.clamp(log_koff, _LOG_PARAM_MIN, _LOG_PARAM_MAX),
+            torch.clamp(log_ksyn, _LOG_PARAM_MIN, _LOG_PARAM_MAX),
+            raw[:, 3],
+        ], dim=1)
+
+
+class DirectBetaPoissonNLL3(BetaPoissonNLLLoss3):
+    r"""Beta-Poisson NLL for the direct ``(F, B, p_on)`` parameterisation.
+
+    L2 and Jacobian smoothing act on the interpretable axes
+    (``log F, log B, logit p_on``) rather than on ``log kon/koff/ksyn``.
+    An optional Gaussian prior on ``log B`` stabilises the F/B decomposition:
+
+        prior_b_weight * mean((log B - prior_b_mean)^2 / (2 * prior_b_sd^2))
+
+    with defaults ``prior_b_mean = log(0.3)``, ``prior_b_sd = 1.0`` and
+    ``prior_b_weight = 0.0`` (off).  Set ``prior_b_weight=0.02`` to enable it.
+    """
+
+    def __init__(self, l2_lambda=1e-4, smooth_lambda=1e-4, target_sum=1e4,
+                 prior_b_mean=PRIOR_B_MEAN, prior_b_sd=PRIOR_B_SD,
+                 prior_b_weight=0.0):
+        super().__init__(l2_lambda=l2_lambda, smooth_lambda=smooth_lambda,
+                         target_sum=target_sum, dropout_rate=0)
+        self.prior_b_mean = float(prior_b_mean)
+        self.prior_b_sd = float(prior_b_sd)
+        self.prior_b_weight = float(prior_b_weight)
+        if self.prior_b_sd <= 0:
+            raise ValueError("prior_b_sd must be positive")
+
+    @staticmethod
+    def _direct_from_output(out):
+        """Recover (log F, log B, logit p_on) from the physical outputs."""
+        pon = torch.sigmoid(torch.clamp(
+            out[:, 0] - out[:, 1], min=-12.0, max=12.0))
+        pon = pon.clamp(min=1e-6, max=1.0 - 1e-6)
+        log_f = out[:, 0] + torch.log1p(-pon)   # log kon + log(1-p)
+        log_b = out[:, 2] - out[:, 1]           # log ksyn - log koff
+        logit_pon = torch.log(pon) - torch.log1p(-pon)
+        return log_f, log_b, logit_pon
+
+    def _regularisation_terms(self, model, out, x_input):
+        """Return (l2, smooth, prior) on the direct axes.
+
+        The zero-inflation subclass extends this to include the gate logit in
+        the Jacobian term; the gate is never L2-penalised.
+        """
+        log_f, log_b, logit_pon = self._direct_from_output(out)
+        regs = [log_f, log_b, logit_pon]
+
+        j_loss = sum(_calc_jacobian_norm(r, x_input) for r in regs)
+        smooth_loss = self.smooth_lambda * j_loss
+        l2_loss = self.l2_lambda * sum(
+            (r ** 2).mean() for r in regs) / len(regs)
+        prior = self.prior_b_weight * (
+            (log_b - self.prior_b_mean) ** 2
+            / (2.0 * self.prior_b_sd ** 2)).mean()
+        return l2_loss, smooth_loss, prior
+
+    def forward(self, model, x_input, x_obs, library_size):
+        x_input.requires_grad_(True)
+        out = model(x_input)
+        l2_loss, smooth_loss, prior = self._regularisation_terms(
+            model, out, x_input)
+
+        log_prob = self._log_prob_from_output(out, x_obs, library_size)
+        nll_loss = -log_prob.mean()
+
+        total_loss = nll_loss + l2_loss + smooth_loss + prior
+        return total_loss, {
+            "total": total_loss,
+            "nll": nll_loss,
+            "l2": l2_loss,
+            "smooth": smooth_loss,
+            "prior": prior,
+        }
+
+
+class ZifDirectBetaPoissonNLL3(ZifBetaPoissonNLLLoss3):
+    """ZBP3D loss: zero-inflated BP3 with direct-axis regularisation.
+
+    The likelihood and gate are exactly those of :class:`ZBP3`
+    (``ZifBetaPoissonNLLLoss3``).  L2 and Jacobian smoothing act on
+    ``log F, log B, logit p_on``; the gate logit contributes to the Jacobian
+    only and is not L2-penalised.  The optional B prior is off by default.
+    """
+
+    def __init__(self, l2_lambda=1e-4, smooth_lambda=1e-4, target_sum=1e4,
+                 prior_b_mean=PRIOR_B_MEAN, prior_b_sd=PRIOR_B_SD,
+                 prior_b_weight=0.0):
+        super().__init__(l2_lambda=l2_lambda, smooth_lambda=smooth_lambda,
+                         target_sum=target_sum)
+        self.prior_b_mean = float(prior_b_mean)
+        self.prior_b_sd = float(prior_b_sd)
+        self.prior_b_weight = float(prior_b_weight)
+        if self.prior_b_sd <= 0:
+            raise ValueError("prior_b_sd must be positive")
+
+    # Share the exact inverse mapping with the non-gate direct loss.
+    _direct_from_output = staticmethod(DirectBetaPoissonNLL3._direct_from_output)
+
+    def _regularisation_terms(self, model, out, x_input):
+        log_f, log_b, logit_pon = self._direct_from_output(out)
+        n_kin = model.n_params
+        regs = [log_f, log_b, logit_pon]
+        j_loss = sum(_calc_jacobian_norm(r, x_input) for r in regs)
+        # Gate: Jacobian only, never L2.
+        j_loss = j_loss + _calc_jacobian_norm(out[:, n_kin], x_input)
+        smooth_loss = self.smooth_lambda * j_loss
+        l2_loss = self.l2_lambda * sum(
+            (r ** 2).mean() for r in regs) / len(regs)
+        prior = self.prior_b_weight * (
+            (log_b - self.prior_b_mean) ** 2
+            / (2.0 * self.prior_b_sd ** 2)).mean()
+        return l2_loss, smooth_loss, prior
+
+    def forward(self, model, x_input, x_obs, library_size):
+        x_input.requires_grad_(True)
+        out = model(x_input)
+        l2_loss, smooth_loss, prior = self._regularisation_terms(
+            model, out, x_input)
+        log_prob = self._log_prob_from_output(out, x_obs, library_size)
+        nll_loss = -log_prob.mean()
+        total_loss = nll_loss + l2_loss + smooth_loss + prior
+        return total_loss, {
+            "total": total_loss,
+            "nll": nll_loss,
+            "l2": l2_loss,
+            "smooth": smooth_loss,
+            "prior": prior,
+        }
+
+
 # -------------------- sckModel class --------------------
 _MODEL_REGISTRY = {
     "BP3": (BetaPoissonPredictor3, BetaPoissonNLLLoss3),
+    "BP3D": (DirectBurstPredictor3, DirectBetaPoissonNLL3),
     "ZBP3": (ZifBetaPoissonPredictor3, ZifBetaPoissonNLLLoss3),
+    "ZBP3D": (ZifDirectBurstPredictor3, ZifDirectBetaPoissonNLL3),
     "NB2": (NegativeBinomialPredictor2, NegativeBinomialNLLLoss2),
     "ZNB2": (ZifNegativeBinomialPredictor2, ZifNegativeBinomialNLLLoss2),
+    "NB2D": (DirectNegativeBinomialPredictor2, DirectNegativeBinomialNLLLoss2),
+    "ZNB2D": (ZifDirectNegativeBinomialPredictor2,
+              ZifDirectNegativeBinomialNLLLoss2),
 }
+
+# Models whose loss regularises physically interpretable direct axes.
+DIRECT_MODEL_NAMES = ("BP3D", "ZBP3D", "NB2D", "ZNB2D")
+# Direct models that accept the optional Gaussian prior on log B.
+PRIOR_MODEL_NAMES = ("BP3D", "ZBP3D")
+
+
+_CHECKPOINT_FORMAT = "burstkin.sckModel.checkpoint"
+_CHECKPOINT_VERSION = 1
+
+
+def _torch_load(path, map_location="cpu"):
+    """Load a checkpoint, accepting both torch>=2.6 and older defaults."""
+    try:
+        return torch.load(path, map_location=map_location, weights_only=False)
+    except TypeError:  # torch < 2.0 has no weights_only argument
+        return torch.load(path, map_location=map_location)
+
+
+def _strip_module_prefix(state_dict):
+    """Remove a leading ``module.`` prefix left by DataParallel checkpoints."""
+    if (isinstance(state_dict, dict) and state_dict
+            and all(str(k).startswith("module.") for k in state_dict)):
+        return {str(k)[len("module."):]: v for k, v in state_dict.items()}
+    return state_dict
+
+
+def _state_dict_input_dim(state_dict):
+    """Infer the input dimension from the first trunk layer of a raw state dict."""
+    for key in ("trunk.0.weight", "net.0.weight"):
+        value = state_dict.get(key)
+        if value is not None and hasattr(value, "shape") and len(value.shape) == 2:
+            return int(value.shape[1])
+    return None
+
+
+def _infer_legacy_model_name(state_dict):
+    """Infer a model variant from a raw (metadata-free) state dict.
+
+    Raw checkpoints carry no variant metadata.  ``BP3`` is recognised by its
+    ``dropout_w`` parameter.  Four-output heads default to ``ZBP3`` and
+    two-output heads to ``NB2`` for backwards compatibility: ``save`` always
+    writes metadata, so a metadata-free ZBP3D/ZNB2D checkpoint can only have
+    been produced by manually saving a state dict.  Three-output heads remain
+    ambiguous (BP3D, ZNB2 or ZNB2D) and must be loaded with an explicit
+    ``name``.
+    """
+    head_key = "head.weight" if "head.weight" in state_dict else "net.5.weight"
+    head = state_dict.get(head_key)
+    if head is None or not hasattr(head, "shape"):
+        raise ValueError("Cannot infer model type: checkpoint has no head.weight.")
+    out_dim = int(head.shape[0])
+    if "dropout_w" in state_dict:
+        return "BP3"
+    if out_dim == 4:
+        return "ZBP3"
+    if out_dim == 2:
+        return "NB2"
+    if out_dim == 3:
+        raise ValueError(
+            "Ambiguous legacy checkpoint: a 3-output head without metadata "
+            "could be BP3D, ZNB2 or ZNB2D. Re-run with name='BP3D', "
+            "name='ZNB2' or name='ZNB2D'.")
+    raise ValueError(f"Cannot infer model type from head with {out_dim} outputs.")
 
 
 class sckModel:
     """High-level wrapper for a burstkin model variant.
 
-    Selects one of four likelihoods, all sharing the same 26-feature input and
-    the same 26 -> 32 -> 32 -> 32 Softplus trunk:
+    Selects one of eight likelihoods, all sharing the same
+    26/31 -> 32 -> 32 -> 32 Softplus trunk:
 
-    * ``"BP3"``  -- Beta-Poisson, three kinetic parameters (kon, koff, ksyn).
-    * ``"NB2"``  -- negative binomial with mean r * b * lib / target_sum.
-    * ``"ZNB2"`` -- NB2 plus a learned zero-inflation gate.
-    * ``"ZBP3"`` -- BP3 plus a learned zero-inflation gate.
+    * ``"BP3"``   -- Beta-Poisson, three kinetic parameters (kon, koff, ksyn).
+    * ``"BP3D"``  -- Beta-Poisson on direct axes (log F, log B, logit p_on).
+    * ``"NB2"``   -- negative binomial with mean r * b * lib / target_sum.
+    * ``"ZNB2"``  -- NB2 plus a learned zero-inflation gate.
+    * ``"ZBP3"``  -- BP3 plus a learned zero-inflation gate.
+    * ``"ZBP3D"`` -- ZBP3 with direct-axis regularisation.
+    * ``"NB2D"``  -- NB2 with regularisation on log mu_norm and log r.
+    * ``"ZNB2D"`` -- ZNB2 with direct-axis regularisation.
+
+    All four ``*D`` variants keep the physical predictor outputs; only the
+    L2/Jacobian axes (and the optional B prior for BP3D/ZBP3D) change.  The
+    default remains ``"BP3"`` so that direct ``sckModel()`` construction and
+    existing checkpoints keep their historical behaviour.  New training runs
+    should use :func:`burstkin.train`, whose default is BP3D + V3 with the B
+    prior disabled (``prior_b_weight=0``).
 
     Usage
     -----
@@ -699,26 +1107,36 @@ class sckModel:
 
     Parameters
     ----------
-    name : {"BP3", "NB2", "ZNB2", "ZBP3"}, default="BP3"
+    name : {"BP3", "BP3D", "ZBP3", "ZBP3D", "NB2", "ZNB2", "NB2D", "ZNB2D"}, default="BP3"
         Model variant.
     input_dim : int, default=26
-        Input feature dimension (matches the 26-dim local-neighborhood features).
+        Input feature dimension (26 for V1, 31 for V3).
     hidden_dim : int, default=32
         Predictor hidden-layer dimension.
     target_sum : float, default=1e4
         Target sum for library-size normalization.
     l2_lambda : float, default=1e-4
-        L2 regularization coefficient (kinetic log-parameters).
+        L2 regularization coefficient.
     smooth_lambda : float, default=1e-4
         Jacobian smoothing coefficient.
     dropout_rate : {0, None, float}, default=0
         Only supported for BP3; retains the original technical-dropout path.
-        ZBP3/ZNB2 use their learned head gate instead.
+        ZBP3/ZBP3D/ZNB2/ZNB2D use their learned head gate instead.
+    loss_kwargs : dict, optional
+        Extra loss arguments.  For BP3D and ZBP3D the defaults are
+        ``prior_b_mean=log(0.3)``, ``prior_b_sd=1.0`` and
+        ``prior_b_weight=0.0`` (prior off).  Pass
+        ``{"prior_b_weight": 0.02}`` to enable the B prior.  NB2D/ZNB2D have no
+        prior and reject ``prior_*`` arguments.
+    feature_name : {"v1", "v3"}, optional
+        Feature set cooperating with ``input_dim``.  Inferred from the
+        dimension when omitted; stored in checkpoints for prediction.
     """
 
     def __init__(self, name: str = "BP3", input_dim: int = 26, hidden_dim: int = 32,
                  target_sum: float = 1e4, l2_lambda: float = 1e-4,
-                 smooth_lambda: float = 1e-4, dropout_rate=0):
+                 smooth_lambda: float = 1e-4, dropout_rate=0,
+                 loss_kwargs=None, feature_name=None):
         # Backwards compatibility with the old ``sckModel(input_dim=...)`` positional form.
         if isinstance(name, (int, np.integer)):
             input_dim = int(name)
@@ -728,8 +1146,26 @@ class sckModel:
                 f"Unsupported model name: {name!r}. "
                 f"Choose from {sorted(_MODEL_REGISTRY)}.")
         if dropout_rate != 0 and name != "BP3":
-            raise ValueError("dropout_rate is only supported for BP3; "
-                             "ZBP3/ZNB2 use their learned zero-inflation gate.")
+            raise ValueError(
+                "dropout_rate is only supported for BP3; "
+                "ZBP3/ZBP3D/ZNB2/ZNB2D use their learned zero-inflation gate.")
+
+        if feature_name is not None:
+            # Imported lazily to keep models.py usable without numba at import time.
+            from .features import get_feature_extractor
+            extractor_cls = get_feature_extractor(feature_name)
+            ext_dim = getattr(extractor_cls, "n_features", None)
+            if ext_dim is not None and int(ext_dim) != int(input_dim):
+                raise ValueError(
+                    f"feature_name={feature_name!r} expects input_dim={ext_dim}, "
+                    f"got {input_dim}.")
+            feature_name = getattr(extractor_cls, "feature_name", feature_name)
+        else:
+            from .features import feature_name_from_input_dim
+            try:
+                feature_name = feature_name_from_input_dim(input_dim)
+            except ValueError:
+                feature_name = None   # custom extractor; must be supplied at predict time
 
         self.name = name
         self.input_dim = input_dim
@@ -738,24 +1174,141 @@ class sckModel:
         self.smooth_lambda = smooth_lambda
         self.target_sum = target_sum
         self.dropout_rate = dropout_rate
+        self.feature_name = feature_name
         self.loss_history = []    # Training loss history, converted to pd.DataFrame after training
 
         predictor_cls, loss_cls = _MODEL_REGISTRY[name]
         self.model = predictor_cls(input_dim, hidden_dim)
-        loss_kwargs = dict(
+
+        # Model-specific defaults (BP3D/ZBP3D B prior, off by default).
+        loss_overrides = dict(DEFAULT_LOSS_KWARGS.get(name, {}))
+        if loss_kwargs is not None:
+            if not isinstance(loss_kwargs, dict):
+                raise TypeError("loss_kwargs must be a dict or None")
+            loss_overrides.update(loss_kwargs)
+        prior_keys = {"prior_b_mean", "prior_b_sd", "prior_b_weight"}
+        unsupported = prior_keys.intersection(loss_overrides)
+        if unsupported and name not in PRIOR_MODEL_NAMES:
+            raise ValueError(
+                f"{sorted(unsupported)} only supported by "
+                f"{list(PRIOR_MODEL_NAMES)} (got {name!r}).")
+        self.loss_kwargs = loss_overrides
+
+        model_loss_kwargs = dict(
             l2_lambda=self.l2_lambda,
             smooth_lambda=self.smooth_lambda,
             target_sum=self.target_sum,
         )
         if name == "BP3":
-            loss_kwargs["dropout_rate"] = dropout_rate
-        self.loss_fn = loss_cls(**loss_kwargs)
+            model_loss_kwargs["dropout_rate"] = dropout_rate
+        model_loss_kwargs.update(loss_overrides)
+        self.loss_fn = loss_cls(**model_loss_kwargs)
         self.param_names = tuple(self.model.param_names)
         self.has_zero_inflation = bool(self.model.has_zero_inflation)
+
+    def get_config(self):
+        """Return the constructor arguments needed to rebuild this model."""
+        return {
+            "name": self.name,
+            "input_dim": int(self.input_dim),
+            "hidden_dim": int(self.hidden_dim),
+            "target_sum": float(self.target_sum),
+            "l2_lambda": float(self.l2_lambda),
+            "smooth_lambda": float(self.smooth_lambda),
+            "dropout_rate": self.dropout_rate,
+            "loss_kwargs": dict(self.loss_kwargs),
+            "feature_name": self.feature_name,
+        }
+
+    def save(self, path):
+        """Save model weights plus the metadata needed for inference.
+
+        The payload contains the model name, input dimension, feature set,
+        ``target_sum``, effective loss overrides and, for direct BP models, the
+        effective ``prior_b_weight`` (0 by default).  Raw ``state_dict`` files
+        remain loadable through :meth:`load` for backwards compatibility.
+        """
+        payload = {
+            "format": _CHECKPOINT_FORMAT,
+            "format_version": _CHECKPOINT_VERSION,
+            "model_name": self.name,
+            "feature_name": self.feature_name,
+            "input_dim": int(self.input_dim),
+            "prior_b_weight": self.loss_kwargs.get("prior_b_weight"),
+            "model_config": self.get_config(),
+            "state_dict": self.model.state_dict(),
+        }
+        torch.save(payload, path)
+        return path
+
+    @classmethod
+    def load(cls, path, map_location="cpu", name=None, input_dim=None,
+             feature_name=None, target_sum=None):
+        """Load a checkpoint saved by :meth:`save` or a legacy raw state dict.
+
+        New checkpoints carry metadata, so BP3D/V3 selection is automatic.
+        Legacy raw state dicts have no metadata: BP3 is recognised by its
+        ``dropout_w`` parameter and the feature set is inferred from the input
+        dimension (26 -> V1, 31 -> V3).  Ambiguous 3-output checkpoints must be
+        loaded with an explicit ``name``.  ``target_sum`` cannot be recovered
+        from a raw checkpoint and defaults to 1e4; this affects loss/moment
+        evaluation but not prediction.
+
+        Parameters
+        ----------
+        path : str or path-like
+            Checkpoint file.
+        map_location : str, default="cpu"
+            Device mapping passed to ``torch.load``.
+        name, input_dim, feature_name, target_sum : optional
+            Explicit overrides.  For metadata checkpoints these override the
+            saved values; for raw state dicts they disambiguate the model.
+        """
+        payload = _torch_load(path, map_location=map_location)
+        if isinstance(payload, dict) and payload.get("format") == _CHECKPOINT_FORMAT:
+            version = int(payload.get("format_version", 1))
+            if version > _CHECKPOINT_VERSION:
+                raise ValueError(
+                    f"Checkpoint format version {version} is newer than this "
+                    f"burstkin build supports ({_CHECKPOINT_VERSION}).")
+            config = dict(payload["model_config"])
+            if name is not None:
+                config["name"] = name
+            if input_dim is not None:
+                config["input_dim"] = int(input_dim)
+            if feature_name is not None:
+                config["feature_name"] = feature_name
+            if target_sum is not None:
+                config["target_sum"] = float(target_sum)
+            model = cls(**config)
+            model.model.load_state_dict(payload["state_dict"])
+            return model
+
+        # Legacy raw state dict (possibly with a ``net.*`` or ``module.`` prefix).
+        state_dict = _strip_module_prefix(payload)
+        if not isinstance(state_dict, dict):
+            raise TypeError(f"Unrecognised checkpoint at {path!r}: {type(payload)}")
+        resolved_dim = int(input_dim) if input_dim is not None else \
+            _state_dict_input_dim(state_dict)
+        if resolved_dim is None:
+            raise ValueError("Cannot infer input_dim from legacy checkpoint; "
+                             "pass input_dim explicitly.")
+        resolved_name = name if name is not None else \
+            _infer_legacy_model_name(state_dict)
+        model = cls(
+            name=resolved_name,
+            input_dim=resolved_dim,
+            target_sum=1e4 if target_sum is None else float(target_sum),
+            feature_name=feature_name,
+        )
+        model.model.load_state_dict(state_dict)
+        return model
 
     def __repr__(self):
         return (
             f"sckModel(name='{self.name}', "
+            f"input_dim={self.input_dim}, "
+            f"feature_name={self.feature_name!r}, "
             f"l2_lambda={self.l2_lambda}, "
             f"smooth_lambda={self.smooth_lambda}, "
             f"target_sum={self.target_sum}, "
