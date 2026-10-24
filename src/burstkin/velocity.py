@@ -13,6 +13,8 @@ Depends on scvelo for moments smoothing and HVG (lazily imported; a hint is show
 Main functions:
     compute_burst_velocity  burst velocity computation and gene selection
     velocity_coherence      velocity direction-coherence metric (cosine)
+    run_moments             scVelo kNN moments (public helper)
+    smooth_velocity_field   kNN velocity-field smoothing (public helper)
 
 Reference: scripts/gastrulation_e75_velocity.ipynb (validated: 700 genes, coherence ~0.68)
 """
@@ -90,12 +92,32 @@ def _build_shared_hvg(adata, n_top_genes, hvg_min_shared_counts):
     return hvg, tmp
 
 
-def _run_moments(adata, n_pcs, n_neighbors):
+def run_moments(adata, n_pcs=30, n_neighbors=30):
     """Run scv.pp.moments and return the smoothed (uns_s, spl_s).
 
     scv.pp.moments normalizes the raw spliced/unspliced layers in place and reuses the existing
     neighbor graph (rebuilding only when the neighbor count < n_neighbors). Here we save raw copies
     before the call and restore them after, keeping the function idempotent and input layers untouched.
+
+    Parameters
+    ----------
+    adata : AnnData
+        Must contain raw ``layers['spliced']`` and ``layers['unspliced']``.
+    n_pcs : int, default=30
+        Number of principal components used when a neighbor graph has to be built.
+    n_neighbors : int, default=30
+        Number of neighbours used when a neighbor graph has to be built.
+
+    Returns
+    -------
+    uns_s : ndarray, shape (n_cells, n_vars)
+        kNN-smoothed unspliced expression.
+    spl_s : ndarray, shape (n_cells, n_vars)
+        kNN-smoothed spliced expression.
+
+    Notes
+    -----
+    Requires the optional scvelo dependency (declared in pyproject).
     """
     import scvelo as scv
     orig_s = adata.layers["spliced"].copy()
@@ -109,6 +131,10 @@ def _run_moments(adata, n_pcs, n_neighbors):
     adata.layers["spliced"] = orig_s
     adata.layers["unspliced"] = orig_u
     return uns_s, spl_s
+
+
+# Backward-compatible private alias.
+_run_moments = run_moments
 
 
 def _coherence_from(vb, adata):
@@ -125,17 +151,37 @@ def _coherence_from(vb, adata):
     return float(np.mean((zn * zsn).sum(1)))
 
 
-def _smooth_velocity_field(v, adata, w=0.5):
-    """V2 velocity-field smoothing: v_s = w·v + (1-w)·kNN neighborhood mean (gene space, connectivities-weighted).
+def smooth_velocity_field(v, adata, w=0.5):
+    """Smooth a per-cell velocity field over the kNN graph.
 
-    Main remedy for swirls (see burst-velocity-denoise): removes sub-neighborhood-scale per-gene residual
-    sign flips (the direct source of swirls) without moving the macro direction. v is the (n_obs, n_vars) dense field; returns float32, same shape.
+    V2 velocity-field smoothing: ``v_s = w * v + (1 - w) * kNN neighborhood mean``
+    (gene space, connectivities-weighted). This is the main remedy for swirls:
+    it removes sub-neighborhood-scale per-gene residual sign flips (the direct
+    source of swirls) without moving the macro direction.
+
+    Parameters
+    ----------
+    v : ndarray, shape (n_obs, n_vars)
+        Dense per-cell velocity field.
+    adata : AnnData
+        Must contain ``obsp['connectivities']``.
+    w : float, default=0.5
+        Weight of the cell's own velocity; ``1 - w`` is the kNN mean.
+
+    Returns
+    -------
+    ndarray, shape (n_obs, n_vars), dtype float32
+        Smoothed velocity field.
     """
     conn = adata.obsp["connectivities"].tocsr()
     deg = np.asarray(conn.sum(1)).ravel()
     deg[deg == 0] = 1.0
     nbr_mean = conn @ v / deg[:, None]
     return (w * v + (1 - w) * nbr_mean).astype(np.float32)
+
+
+# Backward-compatible private alias.
+_smooth_velocity_field = smooth_velocity_field
 
 
 # -------------------- 2. Burst velocity computation --------------------

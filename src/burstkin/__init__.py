@@ -17,13 +17,21 @@ Main modules:
     spatial  spatial autocorrelation analysis (Moran's I)
     debulk   pseudo-bulk simulation and deconvolution (experimental)
     velocity burst velocity inference and scVelo integration (moments/stream/overlap)
+    denoise  derived burst quantities (F, B, pon) and denoised expression
+    nulls    strict-null BP3 resampling and per-gene count shuffling
+    metrics  calibration, reconstruction error, kNN retention and shuffle curves
+    velocity_metrics  CBDir, ICCoh, consistency and lineage direction scores
+    lineage  interweaving, transition enrichment and edge orientation
 """
 
 __version__ = "0.1.0"
 
+from . import denoise, lineage, metrics, nulls, velocity, velocity_metrics
+
 from .utils import get_device, set_global_seed
 from .data import (read_cellranger_h5, read_cellranger_3files, preprocess_data,
-                   reclust, subset_feature_neighbors)
+                   reclust, subset_feature_neighbors, extract_knn_arrays,
+                   compute_neighbor_means)
 from .features import (PointFeatureExtractor, PointFeatureExtractorV3,
                        get_feature_extractor)
 from .models import (sckModel, BetaPoissonPredictor3, DirectBurstPredictor3,
@@ -41,4 +49,13 @@ from .train import train
 from .predict import predict
 from .simulate import simulate_nb2, simulate_bp3
 from .spatial import calculate_moran_i
-from .velocity import compute_burst_velocity, velocity_coherence
+from .velocity import (compute_burst_velocity, velocity_coherence,
+                       run_moments, smooth_velocity_field)
+from .denoise import derived_parameters, denoised_expression
+from .nulls import strict_null, count_shuffle
+from .metrics import (calibration, reconstruction_error, knn_retention,
+                      gene_shuffle_curve)
+from .velocity_metrics import (cross_boundary_correctness, inner_cluster_coh,
+                               velocity_consistency, lineage_consistency,
+                               top_target_accuracy)
+from .lineage import interweave_matrix, enrichment_matrix, orient_edges

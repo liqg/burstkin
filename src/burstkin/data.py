@@ -84,7 +84,7 @@ def read_cellranger_3files(path, prefix):
     return adata
 
 # -------------------- Feature-graph helpers --------------------
-def _extract_knn_arrays(adata: AnnData, n_neighbors: int):
+def extract_knn_arrays(adata: AnnData, n_neighbors: int):
     """Extract the nearest ``n_neighbors`` non-self neighbours from scanpy's graph.
 
     The distances matrix returned by :func:`scanpy.pp.neighbors` stores each
@@ -138,6 +138,10 @@ def _extract_knn_arrays(adata: AnnData, n_neighbors: int):
         indices[i] = cols[order]
         distances[i] = vals[order]
     return indices, distances, indices_col
+
+
+# Backward-compatible private alias: the helper was internal in 0.1.0.
+_extract_knn_arrays = extract_knn_arrays
 
 
 def subset_feature_neighbors(adata: AnnData, n_neighbors: int) -> AnnData:
@@ -303,7 +307,7 @@ def preprocess_data(adata, n_neighbors=200, n_pca=50, n_top_genes=2000,
     n_neighbors_eff = int(min(n_neighbors, k_graph))
     sc.pp.neighbors(adata, use_rep='X_pca', n_neighbors=k_graph + 1,
                     metric='euclidean', random_state=0)
-    indices, distances, indices_col = _extract_knn_arrays(adata, n_neighbors_eff)
+    indices, distances, indices_col = extract_knn_arrays(adata, n_neighbors_eff)
 
     # 5. Default KNN + UMAP + multi-resolution clustering
     sc.pp.neighbors(adata, random_state=0)
