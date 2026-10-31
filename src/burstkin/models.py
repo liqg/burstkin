@@ -1213,7 +1213,8 @@ class sckModel:
     L2/Jacobian regularisers act.  The two NB2 variants likewise share the
     same likelihood and ``[log r, log b]`` head.  The default is ``"BP3K"``.
     New training runs should use :func:`burstkin.train`, whose default is
-    BP3D + V3 with the B prior disabled (``prior_b_weight=0``).
+    BP3K + V3.  The optional B prior belongs to the BP3D comparator and is
+    disabled by default (``prior_b_weight=0``).
 
     Usage
     -----

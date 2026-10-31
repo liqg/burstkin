@@ -46,7 +46,7 @@ import burstkin
 
 adata = burstkin.read_cellranger_h5("filtered_feature_bc_matrix.h5")
 adata = burstkin.preprocess_data(adata)          # PCA, kNN, UMAP, clustering
-model = burstkin.train(adata, model_name="BP3D") # final direct-axis model
+model = burstkin.train(adata, model_name="BP3K") # final kinetic-axis model
 adata = burstkin.predict(adata, model)
 
 den = burstkin.denoised_expression(adata)

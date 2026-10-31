@@ -24,7 +24,7 @@ Leiden clusters in the AnnData object.
 ```python
 model = burstkin.train(
     adata,
-    model_name="BP3D",     # final model; BP3 is the legacy parameterisation
+    model_name="BP3K",     # final model; BP3D is a comparator
     max_epochs=200,
     min_epochs=50,
     n_genes=200,

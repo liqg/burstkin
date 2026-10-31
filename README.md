@@ -13,7 +13,7 @@ import burstkin
 
 adata = burstkin.read_cellranger_h5("filtered_feature_bc_matrix.h5")
 adata = burstkin.preprocess_data(adata)
-model = burstkin.train(adata, model_name="BP3D")
+model = burstkin.train(adata, model_name="BP3K")
 adata = burstkin.predict(adata, model)   # fast block-wise path by default
 
 # layers: kon, koff, ksyn
@@ -28,9 +28,10 @@ reference path explicitly.
 ## Model
 
 BP3: `X ~ Poisson(z * ksyn * lib / target_sum)`, `z ~ Beta(kon, koff)`.
-BP3D is the final direct-axis parameterisation (`log F`, `log B`,
-`logit p_on`).  Burst frequency and burst size are derived quantities; see
-`docs/method.md`.
+BP3K is the final kinetic-axis parameterisation (`logit p_on`, `log k_on`,
+`log k_syn`) and the default for new training runs; BP3D is a direct-axis
+comparator (`log F`, `log B`, `logit p_on`).  Burst frequency and burst size
+are derived quantities; see `docs/method.md`.
 
 ## Downstream API
 

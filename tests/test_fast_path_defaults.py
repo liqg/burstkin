@@ -18,6 +18,11 @@ def test_predict_defaults_to_fast_path():
     assert default is True
 
 
+def test_train_defaults_to_bp3k():
+    from burstkin.train import DEFAULT_MODEL_NAME
+    assert DEFAULT_MODEL_NAME == "BP3K"
+
+
 def test_all_paper_models_are_registered():
     expected = {
         "BetaPoissonPredictor3", "DirectBurstPredictor3",

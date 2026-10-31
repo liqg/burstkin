@@ -18,7 +18,7 @@ burstkin.reclust(...)
 ## Training and prediction
 
 ```python
-burstkin.train(adata, model_name="BP3D", feature_extractor="v3", ...)
+burstkin.train(adata, model_name="BP3K", feature_extractor="v3", ...)
 burstkin.predict(adata, model, use_fast=True, ...)
 burstkin.set_global_seed(seed)
 burstkin.get_device(...)

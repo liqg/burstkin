@@ -11,9 +11,9 @@ from .utils import cutoff_sampling, get_device
 from .features import get_feature_extractor, feature_name_from_extractor
 from .models import sckModel, DIRECT_MODEL_NAMES, PRIOR_MODEL_NAMES
 
-# New training runs default to the validated BP3D + V3 configuration.  The B
-# prior is off by default (DEFAULT_LOSS_KWARGS).
-DEFAULT_MODEL_NAME = "BP3D"
+# New training runs default to the validated BP3K + V3 configuration.  The B
+# prior applies only to BP3D and is off by default.
+DEFAULT_MODEL_NAME = "BP3K"
 DEFAULT_FEATURE_SET = "v3"
 
 # -------------------- Early stopping --------------------
@@ -195,10 +195,10 @@ def train(
         Indices of cells that may be sampled during training. If None, all
         cells are used (the historical behaviour). Held-out cells should be
         excluded here and used only for evaluation.
-    model_name : {"BP3K", "BP3D", "BP3R", "NB2D", "NB2R"}, default="BP3D"
+    model_name : {"BP3K", "BP3D", "BP3R", "NB2D", "NB2R"}, default="BP3K"
         Keyword-only model variant selected through :class:`burstkin.models.sckModel`.
-        The default is the validated BP3D direct-axis head.  Pass ``"BP3K"``
-        explicitly for the kinetic-axis parameterisation.
+        The default is the validated BP3K kinetic-axis head.  Pass ``"BP3D"``
+        explicitly for the direct-axis comparator.
     feature_extractor : {"v1", "v3"} or extractor class, default="v3"
         Feature set.  ``"v1"`` is the original 26-dim extractor; ``"v3"`` adds
         zero fraction, Fano, CV^2, skewness and excess kurtosis (31 dims).
@@ -218,7 +218,7 @@ def train(
     -------
     model : sckModel
         Trained model, containing:
-        - model.model: trained predictor (DirectBurstPredictor3 by default)
+        - model.model: trained predictor (BetaPoissonPredictor3 by default)
         - model.feature_name / model.input_dim: feature metadata for prediction
         - model.loss_history: pd.DataFrame with the loss record for each step
     """

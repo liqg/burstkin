@@ -1,9 +1,9 @@
 # FAQ
 
 **Which model should I use?**
-The supported names are `BP3K`, `BP3D`, `BP3R`, `NB2D` and `NB2R`.  `BP3D`
-is the default for new training runs; `BP3K` is the paper's formal kinetic
-parameterisation.  `BP3R`, `NB2D` and `NB2R` are comparators.
+The supported names are `BP3K`, `BP3D`, `BP3R`, `NB2D` and `NB2R`.  `BP3K`
+is the default for new training runs and the paper's formal kinetic
+parameterisation.  `BP3D`, `BP3R`, `NB2D` and `NB2R` are comparators.
 
 **Why do you call the rates “effective”?**
 Each cell's features are summaries of its local neighbourhood, so the fitted

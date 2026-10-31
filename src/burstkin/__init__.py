@@ -9,7 +9,7 @@ Core workflow:
 Main modules:
     data     data reading and preprocessing (Cell Ranger H5, mtx)
     features  26-dim (V1) / 31-dim (V3) KNN neighborhood features (Numba-accelerated)
-    models    Beta-Poisson burst models (BP3, direct-axis BP3D, NB2 variants)
+    models    Beta-Poisson burst models (BP3K/BP3D/BP3R, NB2 variants)
     train    training pipeline (stratified sampling + gradient accumulation + early stopping)
     predict  parallel inference (Joblib + Numba)
     moments  moment estimation methods (local/global, NB/BP)

@@ -23,9 +23,22 @@ $$
 `F` is the composite burst frequency; it equals `kon` only when `p_on` is
 small.  The package uses the composite form throughout.
 
-## Direct-axis parameterisation (BP3D)
+## Kinetic-axis parameterisation (BP3K)
 
-The final model is the same BP3 likelihood parameterised on
+BP3K is the final model and the default for new training runs.  It keeps the
+BP3 likelihood and parameterises the predictor directly on
+
+$$
+\mathrm{logit}\,p_{on}, \quad \log k_{on}, \quad \log k_{syn},
+$$
+
+with `k_off` derived as `k_on (1 - p_on) / p_on` and the physical rates
+returned as `kon`, `koff` and `ksyn`.  Regularisation acts on these kinetic
+axes.
+
+## Direct-axis comparator (BP3D)
+
+The BP3D comparator is the same BP3 likelihood parameterised on
 
 $$
 \log F, \quad \log B, \quad \mathrm{logit}\,p_{on},
@@ -70,8 +83,8 @@ are not the HVG matrix.
 The three BP3 variants share the same likelihood and physical outputs; only
 the free parameterisation and regularisation axes differ.  The two NB2
 variants likewise share the same likelihood and `[log r, log b]` head.
-BP3D is the default for new training runs; BP3K is the paper's formal
-kinetic parameterisation.
+BP3K is the default for new training runs and the paper's formal kinetic
+parameterisation; BP3D, BP3R, NB2D and NB2R are comparators.
 
 ## Training
 

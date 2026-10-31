@@ -14,10 +14,9 @@ adata = burstkin.read_cellranger_3files("outs/", "filtered_feature_bc_matrix")
 
 ## Choose a model
 
-The five supported model names are `BP3K` (kinetic axes, the paper's formal
-model), `BP3D` (direct F/B axes), `BP3R` (mean/ratio axes), `NB2D` and
-`NB2R`.  `BP3D` remains the default for new training runs; pass
-`model_name="BP3K"` for the kinetic parameterisation.
+The five supported model names are `BP3K` (kinetic axes; the paper's formal
+model and the default), `BP3D` (direct F/B axes), `BP3R` (mean/ratio axes),
+`NB2D` and `NB2R`.  Pass `model_name="BP3D"` for the direct-axis comparator.
 
 ## Control training cost
 
