@@ -20,20 +20,21 @@ Differences from ``predict.predict``:
 
 Supported heads (raw head layout -> physical outputs)
 -----------------------------------------------------
-* ``BP3``/``ZBP3``: raw ``[logit p_on, log kon, log ksyn]`` (+ gate) ->
-  ``kon``, ``koff = kon * exp(-logit p_on)``, ``ksyn`` (+ ``zi_pi``);
-* ``BP3D``/``ZBP3D``: raw ``[log F, log B, logit p_on]`` (+ gate).  The
-  physical parameters are reconstructed exactly as
-  ``DirectBurstPredictor3.forward`` does: ``kon = F/(1-p_on)``,
-  ``koff = F/p_on``, ``ksyn = B*koff`` (+ ``zi_pi``);
-* ``NB2``/``ZNB2``/``NB2D``/``ZNB2D``: raw ``[log r, log b]`` (+ gate) ->
-  ``r``, ``b`` (+ ``zi_pi``).  The ``*D`` variants only change the loss
-  regularisation axes, so the predictor and its raw layout are identical.
+* ``BP3K``: raw ``[logit p_on, log kon, log ksyn]`` ->
+  ``kon``, ``koff = kon * exp(-logit p_on)``, ``ksyn``;
+* ``BP3D``: raw ``[log F, log B, logit p_on]``.  The physical parameters are
+  reconstructed exactly as ``DirectBurstPredictor3.forward`` does:
+  ``kon = F/(1-p_on)``, ``koff = F/p_on``, ``ksyn = B*koff``;
+* ``BP3R``: raw ``[log mu_norm, log r = log(F/B), logit p_on]``.  The two
+  mean/ratio coordinates are converted to log F/log B and then to
+  ``kon``, ``koff`` and ``ksyn`` exactly as ``RatioBurstPredictor3.forward``;
+* ``NB2D``/``NB2R``: raw ``[log r, log b]`` -> ``r``, ``b``.  The two
+  variants only change the loss regularisation axes, so the predictor and
+  its raw layout are identical.
 
-Zero-inflation gates are written as ``zi_pi = sigmoid(logit pi)``.  Custom
-predictor classes and custom feature dimensions are rejected by
-``is_supported`` (with a reason from ``support_status``) so the caller falls
-back to the production ``predict`` explicitly.
+Custom predictor classes and custom feature dimensions are rejected by
+``support_status`` so the caller falls back to the production ``predict``
+explicitly.
 
 The production feature extractor normalises Gaussian distance weights and
 falls back to uniform weights when their raw sum is ``<= 1e-10``.  Uniform
@@ -67,6 +68,7 @@ _Q = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0])
 OUTPUT_BP3 = 0    # raw = [logit p_on, log kon, log ksyn]
 OUTPUT_BP3D = 1   # raw = [log F, log B, logit p_on]
 OUTPUT_NB2 = 2    # raw = [log r, log b]
+OUTPUT_BP3R = 3   # raw = [log mu_norm, log r = log(F/B), logit p_on]
 
 
 # --------------------------------------------------------------------------
@@ -538,6 +540,30 @@ def _write_params_bp3d(raw, out_kon, out_koff, out_ksyn, cell, gene):
 
 
 @njit(inline="always")
+def _write_params_bp3r(raw, out_kon, out_koff, out_ksyn, cell, gene):
+    """BP3R raw head: [log mu_norm, log r = log(F/B), logit p_on].
+
+    Mirrors ``RatioBurstPredictor3.forward`` exactly: the two mean/ratio
+    coordinates are converted to log F/log B, then to physical rates.
+    """
+    log_mu = _clamp(raw[0], _LOG_PARAM_MIN, _LOG_PARAM_MAX)
+    log_r = _clamp(raw[1], _LOG_PARAM_MIN, _LOG_PARAM_MAX)
+    log_f = _clamp(0.5 * (log_mu + log_r), _LOG_PARAM_MIN, _LOG_PARAM_MAX)
+    log_b = _clamp(0.5 * (log_mu - log_r), _LOG_PARAM_MIN, _LOG_PARAM_MAX)
+    logit_pon = _clamp(raw[2], -12.0, 12.0)
+    pon = _clamp(_sigmoid(logit_pon), 1e-5, 1.0 - 1e-5)
+    log_kon = log_f - np.log1p(-pon)
+    log_koff = log_f - np.log(pon)
+    log_ksyn = log_b + log_koff
+    log_kon = _clamp(log_kon, _LOG_PARAM_MIN, _LOG_PARAM_MAX)
+    log_koff = _clamp(log_koff, _LOG_PARAM_MIN, _LOG_PARAM_MAX)
+    log_ksyn = _clamp(log_ksyn, _LOG_PARAM_MIN, _LOG_PARAM_MAX)
+    out_kon[cell, gene] = np.exp(log_kon)
+    out_koff[cell, gene] = np.exp(log_koff)
+    out_ksyn[cell, gene] = np.exp(log_ksyn)
+
+
+@njit(inline="always")
 def _write_params_nb2(raw, out_r, out_b, cell, gene):
     """NB2 raw head: [log r, log b]."""
     out_r[cell, gene] = np.exp(_clamp(raw[0], _LOG_PARAM_MIN, _LOG_PARAM_MAX))
@@ -556,6 +582,8 @@ def _write_params(raw, out0, out1, out2, out_gate, cell, gene,
     """
     if head_kind == OUTPUT_BP3D:
         _write_params_bp3d(raw, out0, out1, out2, cell, gene)
+    elif head_kind == OUTPUT_BP3R:
+        _write_params_bp3r(raw, out0, out1, out2, cell, gene)
     elif head_kind == OUTPUT_NB2:
         _write_params_nb2(raw, out0, out1, cell, gene)
     else:
@@ -588,9 +616,9 @@ def _mlp_block_kernel(feats, n_rows, B, g0, n_in,
     ==================  =========  ======  ==============================
     family              n_params   n_out   physical outputs
     ==================  =========  ======  ==============================
-    BP3 / BP3D          3          3       kon, koff, ksyn
+    BP3 / BP3D / BP3R   3          3       kon, koff, ksyn
     ZBP3 / ZBP3D        3          4       kon, koff, ksyn, zi_pi
-    NB2 / NB2D          2          2       r, b
+    NB2 / NB2D / NB2R   2          2       r, b
     ZNB2 / ZNB2D        2          3       r, b, zi_pi
     ==================  =========  ======  ==============================
 
@@ -748,24 +776,22 @@ _SUPPORTED_FEATURE_DIMS = (26, 31)
 _SUPPORTED_HIDDEN_DIM = 32
 
 # Concrete predictor class -> (raw head kind, has zero-inflation gate,
-# kinetic parameter names).  Only these eight registered architectures are
-# supported; custom classes deliberately fall back to the production path.
+# kinetic parameter names).  Only the five public model names are supported;
+# custom classes deliberately fall back to the production path.
 _MODEL_SPECS = {
     "BetaPoissonPredictor3": (OUTPUT_BP3, False, ("kon", "koff", "ksyn")),
-    "ZifBetaPoissonPredictor3": (OUTPUT_BP3, True, ("kon", "koff", "ksyn")),
     "DirectBurstPredictor3": (OUTPUT_BP3D, False, ("kon", "koff", "ksyn")),
-    "ZifDirectBurstPredictor3": (OUTPUT_BP3D, True, ("kon", "koff", "ksyn")),
-    "NegativeBinomialPredictor2": (OUTPUT_NB2, False, ("r", "b")),
+    "RatioBurstPredictor3": (OUTPUT_BP3R, False, ("kon", "koff", "ksyn")),
     "DirectNegativeBinomialPredictor2": (OUTPUT_NB2, False, ("r", "b")),
-    "ZifNegativeBinomialPredictor2": (OUTPUT_NB2, True, ("r", "b")),
-    "ZifDirectNegativeBinomialPredictor2": (OUTPUT_NB2, True, ("r", "b")),
+    "NB2RDirectPredictor": (OUTPUT_NB2, False, ("r", "b")),
 }
 
 _HEAD_ALIASES = {
-    "bp3": OUTPUT_BP3, "zbp3": OUTPUT_BP3,
-    "bp3d": OUTPUT_BP3D, "zbp3d": OUTPUT_BP3D,
-    "nb2": OUTPUT_NB2, "znb2": OUTPUT_NB2,
-    "nb2d": OUTPUT_NB2, "znb2d": OUTPUT_NB2,
+    "bp3k": OUTPUT_BP3,
+    "bp3d": OUTPUT_BP3D,
+    "bp3r": OUTPUT_BP3R,
+    "nb2d": OUTPUT_NB2,
+    "nb2r": OUTPUT_NB2,
 }
 
 
@@ -785,7 +811,7 @@ def _model_spec(model_obj):
     entry = _MODEL_SPECS.get(cls_name)
     if entry is None:
         return None, (f"unsupported model class {cls_name}; fast path supports "
-                      f"the eight burstkin predictors")
+                      f"the five public burstkin models")
     head_kind, has_gate, param_names = entry
     found_names = tuple(getattr(m, "param_names", ()))
     if found_names != param_names:
@@ -865,9 +891,9 @@ def _model_arrays(model_obj):
 def support_status(adata, model_obj, feature_extractor_cls=None):
     """Return ``(supported, reason)`` for a fast-path attempt.
 
-    Supported: one of the eight burstkin predictors, hidden width 32, feature
-    set V1 (26) or V3 (31) matching ``model.input_dim``, the expected number of
-    output rows (kinetic parameters plus optional gate), and the required
+    Supported: one of the five public burstkin models (BP3K, BP3D, BP3R,
+    NB2D, NB2R), hidden width 32, feature set V1 (26) or V3 (31) matching
+    ``model.input_dim``, the expected number of output rows, and the required
     AnnData layers.  Everything else is rejected with a human-readable reason
     so ``predict`` can fall back explicitly.
     """
@@ -971,11 +997,10 @@ def _fixup_nonuniform_production(adata, model_obj, cells, out, genes,
 def predict_fast(adata, model_obj, all_genes=None, block=64, n_threads=None,
                  out_dir=None, in_memory=False, verbose=True,
                  feature_extractor_cls=None, out_mode=None):
-    """Block-wise prediction for the eight burstkin predictor variants.
+    """Block-wise prediction for the five public predictor variants.
 
     Returns a dict whose keys are exactly ``model.param_names`` (``kon``,
-    ``koff``, ``ksyn`` for BP3/ZBP3/BP3D/ZBP3D; ``r``, ``b`` for the NB2
-    family) plus ``zi_pi`` for zero-inflated variants.  Values are float32
+    ``koff``, ``ksyn`` for BP3K/BP3D/BP3R; ``r``, ``b`` for NB2D/NB2R).  Values are float32
     arrays, either in RAM or memmap-backed.
 
     Parameters
@@ -1017,7 +1042,7 @@ def predict_fast(adata, model_obj, all_genes=None, block=64, n_threads=None,
         wanted = _HEAD_ALIASES.get(str(out_mode).lower(), out_mode)
         if wanted != mode:
             detected = {OUTPUT_BP3: "bp3", OUTPUT_BP3D: "bp3d",
-                        OUTPUT_NB2: "nb2"}[mode]
+                        OUTPUT_BP3R: "bp3r", OUTPUT_NB2: "nb2"}[mode]
             raise ValueError(
                 f"out_mode={out_mode!r} contradicts the model head "
                 f"(detected {detected}).")

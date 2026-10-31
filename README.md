@@ -1,34 +1,53 @@
 # BurstKin — per-cell transcriptional burst kinetics
 
-Infer transcriptional burst parameters (kon, koff, ksyn) from scRNA-seq data using deep learning.
+Infer transcriptional burst parameters (`kon`, `koff`, `ksyn`) from scRNA-seq
+data with a Beta–Poisson generative model.
+
+Documentation: the `docs/` directory (Sphinx/MyST, configured for Read the
+Docs in `.readthedocs.yaml`).
 
 ## Quick start
 
 ```python
 import burstkin
 
-# Read data
 adata = burstkin.read_cellranger_h5("filtered_feature_bc_matrix.h5")
-
-# Preprocess (PCA, KNN, UMAP)
 adata = burstkin.preprocess_data(adata)
+model = burstkin.train(adata, model_name="BP3D")
+adata = burstkin.predict(adata, model)   # fast block-wise path by default
 
-# Train model
-model = burstkin.train(adata, model_name="BP3")
-
-# Predict burst parameters
-adata = burstkin.predict(adata, model)
-
-# Results in adata.layers
-# adata.layers['kon']  — promoter activation rate
-# adata.layers['koff'] — promoter inactivation rate
-# adata.layers['ksyn'] — synthesis rate
-
-# Convenience definitions (compute from raw parameters):
-# burst frequency = (kon * koff) / (kon + koff)
-# burst size = ksyn / koff
+# layers: kon, koff, ksyn
+params = burstkin.derived_parameters(adata)   # F, B, pon, mu_norm
+den = burstkin.denoised_expression(adata)     # mu_norm, mu_count, flux
 ```
+
+`predict` uses the fast block-wise kernel for all five supported model names:
+BP3K, BP3D, BP3R, NB2D and NB2R. `use_fast=False` selects the gene-parallel
+reference path explicitly.
 
 ## Model
 
-Beta-Poisson 3-parameter model: X ~ Poisson(ksyn × z), z ~ Beta(kon, koff)
+BP3: `X ~ Poisson(z * ksyn * lib / target_sum)`, `z ~ Beta(kon, koff)`.
+BP3D is the final direct-axis parameterisation (`log F`, `log B`,
+`logit p_on`).  Burst frequency and burst size are derived quantities; see
+`docs/method.md`.
+
+## Downstream API
+
+- `derived_parameters`, `denoised_expression`
+- `strict_null`, `count_shuffle`
+- `calibration`, `reconstruction_error`, `knn_retention`, `gene_shuffle_curve`
+- `compute_burst_velocity`, `velocity_coherence`
+- `cross_boundary_correctness`, `inner_cluster_coh`, `velocity_consistency`
+- `lineage_consistency`, `top_target_accuracy`
+- `interweave_matrix`, `enrichment_matrix`, `orient_edges`
+
+See `docs/api.md` and the docstrings for signatures.
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+pytest
+sphinx-build -b html docs docs/_build/html
+```

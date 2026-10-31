@@ -195,7 +195,13 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
 
     Standardized residuals of the kNN-smoothed unspliced against the BP3 expectation
     ne = ksyn·pon·(lib/ts)·ratio_g and the Beta-Poisson variance Var[new]:
-    v = (uns_s - ne) / sqrt(Var[new] + 1)
+
+        Var[new] = ne + ne² · koff/[kon(kon + koff + 1)]
+        v = (uns_s - ne) / sqrt(Var[new] + 1)
+
+    If total RNA has mean mu and variance mu + mu²c, binomial thinning at any
+    fraction rho gives Var[new] = rho·mu + rho²·mu²c = ne + ne²c, with
+    ne = rho·mu. The variance therefore has no 1/rho factor.
 
     Gene selection (scVelo-style key criteria + cap):
         1) shared HVG (scVelo 2000 seurat)
@@ -270,8 +276,9 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
     ts = float(np.median(lib))
     flux = ksyn * pon * (lib / ts)
     ne = flux * ratio_g[np.newaxis, :]
-    var_new = ne + ne ** 2 / (ratio_g[np.newaxis, :] + 1e-10) \
-        * koff / (kon * (kon + koff + 1) + 1e-10)
+    # Binomial thinning: Var[new] = rho*mu + rho^2*mu^2*c = ne + ne^2*c.
+    # There is no 1/ratio_g factor (ratio_g is a fraction, not a variance scale).
+    var_new = ne + ne ** 2 * koff / (kon * (kon + koff + 1) + 1e-10)
     v_burst = (uns_s - ne) / np.sqrt(var_new + 1)
 
     # 5) scVelo-style key criteria

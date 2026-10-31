@@ -195,23 +195,21 @@ def train(
         Indices of cells that may be sampled during training. If None, all
         cells are used (the historical behaviour). Held-out cells should be
         excluded here and used only for evaluation.
-    model_name : {"BP3", "BP3D", "ZBP3", "ZBP3D", "NB2", "ZNB2", "NB2D", "ZNB2D"}, default="BP3D"
+    model_name : {"BP3K", "BP3D", "BP3R", "NB2D", "NB2R"}, default="BP3D"
         Keyword-only model variant selected through :class:`burstkin.models.sckModel`.
-        The default is the validated BP3D direct-axis head.  Pass ``"BP3"``
-        explicitly to reproduce the historical 26-feature, no-prior model.
-    feature_extractor : {"v1", "v3"} or extractor class, default="v3" for D models
+        The default is the validated BP3D direct-axis head.  Pass ``"BP3K"``
+        explicitly for the kinetic-axis parameterisation.
+    feature_extractor : {"v1", "v3"} or extractor class, default="v3"
         Feature set.  ``"v1"`` is the original 26-dim extractor; ``"v3"`` adds
         zero fraction, Fano, CV^2, skewness and excess kurtosis (31 dims).
-        When omitted, the four direct models (BP3D/ZBP3D/NB2D/ZNB2D) use
-        ``"v3"`` and the legacy models use ``"v1"``.
     loss_kwargs : dict, optional
-        Extra loss arguments forwarded to :class:`sckModel`.  For BP3D and
-        ZBP3D the defaults are ``prior_b_mean=log(0.3)``, ``prior_b_sd=1.0``
+        Extra loss arguments forwarded to :class:`sckModel`.  For BP3D the
+        defaults are ``prior_b_mean=log(0.3)``, ``prior_b_sd=1.0``
         and ``prior_b_weight=0.0`` (prior off).
     prior_b_weight, prior_b_mean, prior_b_sd : float, optional
-        Convenience overrides for the Gaussian prior on ``log B`` in BP3D and
-        ZBP3D (weight, mean and standard deviation; natural-log units).
-        NB2D/ZNB2D have no prior.
+        Convenience overrides for the Gaussian prior on ``log B`` in BP3D
+        (weight, mean and standard deviation; natural-log units).  The other
+        four models have no prior.
     input_dim : int, optional
         Explicit input dimension.  Must agree with the extractor's
         ``n_features`` when provided.
@@ -248,8 +246,7 @@ def train(
     if model_name is None:
         model_name = DEFAULT_MODEL_NAME
     if feature_extractor is None:
-        feature_extractor = (DEFAULT_FEATURE_SET
-                             if model_name in DIRECT_MODEL_NAMES else "v1")
+        feature_extractor = DEFAULT_FEATURE_SET
     extractor_cls = get_feature_extractor(feature_extractor)
     feature_name = feature_name_from_extractor(extractor_cls)
     extractor_dim = int(getattr(extractor_cls, "n_features", 26))

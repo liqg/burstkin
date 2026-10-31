@@ -35,18 +35,16 @@ from .data import (read_cellranger_h5, read_cellranger_3files, preprocess_data,
 from .features import (PointFeatureExtractor, PointFeatureExtractorV3,
                        get_feature_extractor)
 from .models import (sckModel, BetaPoissonPredictor3, DirectBurstPredictor3,
-                     DirectBetaPoissonNLL3, ZifBetaPoissonPredictor3,
-                     ZifDirectBurstPredictor3, ZifDirectBetaPoissonNLL3,
-                     NegativeBinomialPredictor2, ZifNegativeBinomialPredictor2,
+                     DirectBetaPoissonNLL3, RatioBurstPredictor3,
+                     RatioBetaPoissonNLL3, NegativeBinomialPredictor2,
                      DirectNegativeBinomialPredictor2,
-                     ZifDirectNegativeBinomialPredictor2,
-                     DirectNegativeBinomialNLLLoss2,
-                     ZifDirectNegativeBinomialNLLLoss2,
+                     DirectNegativeBinomialNLLLoss2, NB2RDirectPredictor,
+                     NB2RDirectNLLLoss,
                      DIRECT_MODEL_NAMES, PRIOR_MODEL_NAMES,
                      DEFAULT_LOSS_KWARGS, PRIOR_B_MEAN, PRIOR_B_SD,
                      PRIOR_B_WEIGHT)
 from .train import train
-from .predict import predict
+from .predict import predict, DEFAULT_USE_FAST
 from .simulate import simulate_nb2, simulate_bp3
 from .spatial import calculate_moran_i
 from .velocity import (compute_burst_velocity, velocity_coherence,

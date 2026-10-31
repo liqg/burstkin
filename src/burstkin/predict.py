@@ -10,6 +10,10 @@ from joblib import Parallel, delayed
 from .features import (PointFeatureExtractor, get_feature_extractor,
                        feature_name_from_extractor, feature_name_from_input_dim)
 
+# All supported predictor architectures use the block-wise fast path unless
+# the caller explicitly opts out with ``use_fast=False``.
+DEFAULT_USE_FAST = True
+
 
 # -------------------- 0. Feature-set resolution --------------------
 def _resolve_feature_extractor(model_obj, feature_extractor_cls=None):
@@ -61,7 +65,7 @@ def _predict_gene_chunk_task(adata_ref, gene_indices, model_cpu, param_names,
         Prediction model moved to CPU (eval mode).
     param_names : tuple of str
         Kinetic parameter names in output-column order (``kon/koff/ksyn`` for
-        BP3/ZBP3, ``r/b`` for NB2/ZNB2).
+        the BP3 family, ``r/b`` for the NB2 family).
     has_zero_inflation : bool
         Whether the model appends a gate logit that should be saved as ``zi_pi``.
     batch_size : int
@@ -119,8 +123,8 @@ def _predict_gene_chunk_task(adata_ref, gene_indices, model_cpu, param_names,
 
 # -------------------- 2. Unified prediction entry point --------------------
 def predict(adata, model_obj, all_genes=None, n_jobs=None, batch_size=16384,
-            feature_extractor_cls=None, use_fast=True, fast_block=64,
-            fast_threads=None):
+            feature_extractor_cls=None, use_fast=DEFAULT_USE_FAST,
+            fast_block=64, fast_threads=None):
     """Predict burst parameters for all genes/cells and store them in adata.layers.
 
     Uses a two-level parallel strategy:
@@ -147,13 +151,13 @@ def predict(adata, model_obj, all_genes=None, n_jobs=None, batch_size=16384,
         checkpoints on V1 and routes BP3D checkpoints to V3 automatically.
     use_fast : bool, default=True
         Use the block-wise fused kernel (:mod:`burstkin.fast_predict`).  The
-        fast path supports all eight registered predictors (BP3, ZBP3, BP3D,
-        ZBP3D, NB2, ZNB2, NB2D, ZNB2D) with V1 (26) or V3 (31) features and
-        ``hidden_dim=32``.  Other models, custom feature dimensions or missing
-        KNN layers fall back to the gene-parallel path with a printed reason
-        (see ``fast_predict.support_status``).  The feature extractor follows
-        the same precedence as the production path (explicit > checkpoint
-        metadata > input dimension).
+        fast path is the default for all five supported models (BP3K, BP3D,
+        BP3R, NB2D, NB2R) with V1 (26) or V3 (31) features and
+        ``hidden_dim=32``.  Other models, custom feature dimensions or
+        missing KNN layers fall back to the gene-parallel path with a printed
+        reason (see ``fast_predict.support_status``).  The feature extractor
+        follows the same precedence as the production path (explicit >
+        checkpoint metadata > input dimension).
     fast_block : int, default=64
         Genes per tile in the fast path.
     fast_threads : int, optional
@@ -164,15 +168,14 @@ def predict(adata, model_obj, all_genes=None, n_jobs=None, batch_size=16384,
     adata : AnnData
         adata with model-specific parameter layers added:
 
-        - BP3/BP3D: ``kon``, ``koff``, ``ksyn``
-        - ZBP3/ZBP3D: ``kon``, ``koff``, ``ksyn``, ``zi_pi``
-        - NB2/NB2D:  ``r``, ``b``
-        - ZNB2/ZNB2D: ``r``, ``b``, ``zi_pi``
+        - BP3K/BP3D/BP3R: ``kon``, ``koff``, ``ksyn``
+        - NB2D/NB2R: ``r``, ``b``
 
-        For BP3/BP3D/ZBP3/ZBP3D, burst frequency = (kon * koff) / (kon + koff)
-        and burst size = ksyn / koff. For BP3D/ZBP3D these are analytically
-        identical to the head's F and B outputs. For NB2/NB2D/ZNB2/ZNB2D, the
-        likelihood uses mean = r * b * lib / target_sum and
+        For the BP3 variants, burst frequency = (kon * koff) /
+        (kon + koff) and burst size = ksyn / koff.  For BP3D these are
+        analytically identical to the head's F and B outputs; BP3R
+        reconstructs the same rates from mean/ratio axes.  For NB2D/NB2R,
+        the likelihood uses mean = r * b * lib / target_sum and
         variance = mean + mean^2 / r; r and b are reported under their own
         parameterisation and should not be equated to BP3's kon/koff/ksyn.
     """
