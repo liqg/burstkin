@@ -16,68 +16,7 @@ from .models import sckModel, DIRECT_MODEL_NAMES, PRIOR_MODEL_NAMES
 DEFAULT_MODEL_NAME = "BP3K"
 DEFAULT_FEATURE_SET = "v3"
 
-# -------------------- Early stopping --------------------
-class EarlyStopper:
-    """Early-stopping controller based on a sliding-window mean.
-
-    Monitors the training loss and triggers early stopping when the loss
-    shows no significant improvement (improvement < min_delta) over
-    `patience` consecutive windows.
-
-    Parameters
-    ----------
-    model : nn.Module
-        PyTorch model being trained (used to save checkpoints).
-    optimizer : Optimizer
-        Optimizer (used to save state).
-    window_size : int, default=10
-        Sliding window size used to smooth the loss curve.
-    patience : int, default=20
-        Number of consecutive windows without improvement before early stopping.
-    min_delta : float, default=0.1
-        Minimum loss decrease required to count as an "improvement".
-    """
-    def __init__(self, model, optimizer, window_size=10, patience=20, min_delta=0.1):
-        self.window_size = window_size
-        self.patience = patience
-        self.min_delta = min_delta
-        self.model = model
-        self.optimizer = optimizer
-        self.loss_raw = []
-        self.window_means = []
-        self.no_improve_count = 0
-
-    def check_stop(self, current_loss):
-        """Check whether the early-stopping condition is met.
-
-        Parameters
-        ----------
-        current_loss : float
-            Mean loss of the current step.
-
-        Returns
-        -------
-        stop : bool
-            True if training should stop.
-        """
-        self.loss_raw.append(current_loss)
-
-        if len(self.loss_raw) < self.window_size:
-            return False
-
-        current_mean = np.mean(self.loss_raw[-self.window_size:])
-        self.window_means.append(current_mean)
-
-        if len(self.window_means) >= 2:
-            improvement = self.window_means[-2] - current_mean
-            if improvement < self.min_delta:
-                self.no_improve_count += 1
-                if self.no_improve_count >= self.patience:
-                    return True
-            else:
-                self.no_improve_count = 0
-        return False
-
+# -------------------- Training --------------------
 def create_stratified_groups(x, y, n_groups):
     """Sort by y in descending order, split evenly into n_groups, shuffle within groups.
 
@@ -118,8 +57,8 @@ def train(
     l2_lambda=1e-4,
     smooth_lambda=1e-4,
     device=None,
-    max_epochs=300,
-    min_epochs=100,
+    max_epochs=600,
+    min_epochs=0,
     n_genes=200,
     n_cells=200,
     gpu_batch_size=4096,
@@ -171,10 +110,11 @@ def train(
         - other (0,1): use a fixed dropout probability.
     device : str, optional
         Training device ('cuda' / 'cpu'); auto-detected by default.
-    max_epochs : int, default=300
-        Maximum number of training epochs.
-    min_epochs : int, default=100
-        Minimum number of training epochs (early stopping will not trigger before reaching this).
+    max_epochs : int, default=600
+        Fixed number of training steps. Training always runs this budget; there
+        is no early stopping.
+    min_epochs : int, default=0
+        Deprecated and ignored; retained for API compatibility.
     n_genes : int, default=200
         Number of genes sampled per step.
     n_cells : int, default=200
@@ -185,12 +125,12 @@ def train(
     print_loss : bool, default=False
         Whether to print the loss every 50 epochs.
     min_delta : float, default=0.01
-        Minimum loss decrease threshold for early stopping.
+        Deprecated and ignored; retained for API compatibility.
     min_pcnt : float, default=0.02
         Minimum expressing-cell fraction for gene filtering (genes with
         expr_cell_pcnt < this value are excluded from training).
     patience : int, default=40
-        Patience (number of epochs) for early stopping.
+        Deprecated and ignored; retained for API compatibility.
     train_cells : array-like of int, optional
         Indices of cells that may be sampled during training. If None, all
         cells are used (the historical behaviour). Held-out cells should be
@@ -279,19 +219,6 @@ def train(
     model.model = model.model.to(device)
     optimizer = torch.optim.Adam(model.model.parameters(), lr=lr, weight_decay=1e-4)
     
-    # Early stopping initialization
-    try:
-        early_stopper = EarlyStopper(model.model, optimizer, window_size=10, patience=patience, min_delta=min_delta)
-    except NameError:
-        print("Warning: EarlyStopper definition missing, skipping early stopping.")
-        class MockStopper:
-            def __init__(self, patience): self.no_improve_count = 0; self.patience = patience
-            def check_stop(self, loss):
-                self.no_improve_count += 1
-                return self.no_improve_count > self.patience * 10 
-        early_stopper = MockStopper(patience)
-
-
     # --- I. Gene pre-filtering ---
     all_genes_idx = np.where(adata.var['expr_cell_pcnt'] > min_pcnt)[0]
     n_gene_groups = n_genes
@@ -315,9 +242,8 @@ def train(
     extractor = extractor_cls(adata)
     # List used to store the history records
     history_list = []
-    early_stopped = False
     # --- II. Outer loop (Super-Epoch) ---
-    while current_epoch < max_epochs and not early_stopped:
+    while current_epoch < max_epochs:
 
         # 1. --- Re-grouping ---
         try:
@@ -474,27 +400,22 @@ def train(
                             (avg_loss[name] / total_val) * 100 if total_val else 0.0)
                 record["lr"] = optimizer.param_groups[0]['lr']
                 history_list.append(record)
-                avg_step_loss = avg_loss["total"] # used for early stopping check
+                avg_step_loss = avg_loss["total"]  # history logging
             else:
                 avg_step_loss = 0.0
                     
-            # --- Loss, early stopping and scheduling (per Step) ---
+            # --- Loss and scheduling (per Step) ---
             avg_step_loss = total_loss / total_batches_processed if total_batches_processed > 0 else 0.0
             
             if print_loss and current_epoch % 50 == 0:
                 print(f"Epoch {current_epoch+1:03d}/{max_epochs} (Super-Epoch {super_epoch+1}, Step {step+1}/{max_steps_per_super_epoch}) | Loss: {avg_step_loss:.4f} | LR: {optimizer.param_groups[0]['lr']:.6f}")
             
             if device == 'cuda': torch.cuda.empty_cache()
-            gc.collect() 
-            # Early stopping check
+            gc.collect()
             model.loss_history.append(avg_step_loss)
-            if current_epoch >= min_epochs and early_stopper.check_stop(avg_step_loss):
-                print(f"Early stopping triggered at total Epoch {current_epoch+1}")
-                early_stopped = True
-                break
-                
-            scheduler.step() 
-            current_epoch += 1 
+
+            scheduler.step()
+            current_epoch += 1
         
         super_epoch += 1 
 
