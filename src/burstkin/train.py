@@ -11,9 +11,9 @@ from .utils import cutoff_sampling, get_device
 from .features import get_feature_extractor, feature_name_from_extractor
 from .models import sckModel, DIRECT_MODEL_NAMES, PRIOR_MODEL_NAMES
 
-# New training runs default to the validated BP3K + V3 configuration.  The B
-# prior applies only to BP3D and is off by default.
-DEFAULT_MODEL_NAME = "BP3K"
+# Public training defaults to NB2D + V3.  Only BP3R and NB2D are exposed by
+# the public factory; BP3K/BP3D/NB2R remain internal comparator variants.
+DEFAULT_MODEL_NAME = "NB2D"
 DEFAULT_FEATURE_SET = "v3"
 
 # -------------------- Training --------------------
@@ -135,21 +135,21 @@ def train(
         Indices of cells that may be sampled during training. If None, all
         cells are used (the historical behaviour). Held-out cells should be
         excluded here and used only for evaluation.
-    model_name : {"BP3K", "BP3D", "BP3R", "NB2D", "NB2R"}, default="BP3K"
-        Keyword-only model variant selected through :class:`burstkin.models.sckModel`.
-        The default is the validated BP3K kinetic-axis head.  Pass ``"BP3D"``
-        explicitly for the direct-axis comparator.
+    model_name : {"BP3R", "NB2D"}, default="NB2D"
+        Keyword-only public model variant selected through
+        :class:`burstkin.models.sckModel`.  Other registry variants are
+        internal/comparator-only and are rejected by the public factory.
     feature_extractor : {"v1", "v3"} or extractor class, default="v3"
         Feature set.  ``"v1"`` is the original 26-dim extractor; ``"v3"`` adds
         zero fraction, Fano, CV^2, skewness and excess kurtosis (31 dims).
     loss_kwargs : dict, optional
-        Extra loss arguments forwarded to :class:`sckModel`.  For BP3D the
-        defaults are ``prior_b_mean=log(0.3)``, ``prior_b_sd=1.0``
-        and ``prior_b_weight=0.0`` (prior off).
+        Extra loss arguments forwarded to :class:`sckModel`.  The optional
+        Gaussian prior is only implemented by the internal BP3D comparator,
+        which is not a public ``model_name``.
     prior_b_weight, prior_b_mean, prior_b_sd : float, optional
-        Convenience overrides for the Gaussian prior on ``log B`` in BP3D
-        (weight, mean and standard deviation; natural-log units).  The other
-        four models have no prior.
+        Convenience overrides for the Gaussian prior on ``log B`` in the
+        internal BP3D comparator (weight, mean and standard deviation;
+        natural-log units).  The public BP3R/NB2D models have no prior.
     input_dim : int, optional
         Explicit input dimension.  Must agree with the extractor's
         ``n_features`` when provided.

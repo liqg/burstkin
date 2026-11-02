@@ -1345,6 +1345,10 @@ _MODEL_REGISTRY = {
     "NB2R": (NB2RDirectPredictor, NB2RDirectNLLLoss),
 }
 
+# Public factory allow-list.  The other registry entries remain available to
+# internal/comparator code, but callers may only instantiate these two names.
+PUBLIC_MODEL_NAMES = ("BP3R", "NB2D")
+
 # Models whose loss regularises physically interpretable direct axes.
 DIRECT_MODEL_NAMES = ("BP3D", "NB2D")
 # Direct models that accept the optional Gaussian prior on log B.
@@ -1412,37 +1416,30 @@ def _infer_legacy_model_name(state_dict):
 class sckModel:
     """High-level wrapper for a burstkin model variant.
 
-    Selects one of five parameterisations, all sharing the same
-    26/31 -> 32 -> 32 -> 32 Softplus trunk:
+    Public factory for the two supported model variants, all sharing the
+    same 26/31 -> 32 -> 32 -> 32 Softplus trunk:
 
-    * ``"BP3K"`` -- Beta-Poisson on kinetic axes
-      (logit p_on, log k_on, log k_syn).
-    * ``"BP3D"`` -- Beta-Poisson on direct axes (log F, log B, logit p_on).
     * ``"BP3R"`` -- Beta-Poisson on mean/ratio axes
       (log mu_norm, log r = log(F/B), logit p_on).
     * ``"NB2D"`` -- negative binomial with regularisation on
       log mu_norm and log r.
-    * ``"NB2R"`` -- negative binomial with regularisation on
-      log mu_norm and log q = log(r/b).
 
-    The three BP3 variants share the same likelihood and physical outputs;
-    they differ only in the free parameterisation and the axes on which the
-    L2/Jacobian regularisers act.  The two NB2 variants likewise share the
-    same likelihood and ``[log r, log b]`` head.  The default is ``"BP3K"``.
+    The other registry entries (``BP3K``, ``BP3D``, ``NB2R``) remain available
+    to internal/comparator code, but are intentionally not accepted by this
+    public factory.  The default is ``"NB2D"``.
     New training runs should use :func:`burstkin.train`, whose default is
-    BP3K + V3.  The optional B prior belongs to the BP3D comparator and is
-    disabled by default (``prior_b_weight=0``).
+    NB2D + V3.
 
     Usage
     -----
-    >>> model = sckModel(name="BP3K", input_dim=26)
+    >>> model = sckModel(name="NB2D", input_dim=31)
     >>> model.model     # PyTorch predictor
     >>> model.loss_fn   # Matching likelihood + regularisation
 
     Parameters
     ----------
-    name : {"BP3K", "BP3D", "BP3R", "NB2D", "NB2R"}, default="BP3K"
-        Model variant.
+    name : {"BP3R", "NB2D"}, default="NB2D"
+        Public model variant.
     input_dim : int, default=26
         Input feature dimension (26 for V1, 31 for V3).
     hidden_dim : int, default=32
@@ -1467,22 +1464,24 @@ class sckModel:
         dimension when omitted; stored in checkpoints for prediction.
     """
 
-    def __init__(self, name: str = "BP3K", input_dim: int = 26,
+    def __init__(self, name: str = "NB2D", input_dim: int = 26,
                  hidden_dim: int = 32,
                  target_sum: float = 1e4, l2_lambda: float = 1e-4,
                  smooth_lambda: float = 1e-4, dropout_rate=0,
-                 loss_kwargs=None, feature_name=None):
+                 loss_kwargs=None, feature_name=None, _allow_internal=False):
         # Backwards compatibility with the old ``sckModel(input_dim=...)`` positional form.
         if isinstance(name, (int, np.integer)):
             input_dim = int(name)
-            name = "BP3K"
-        if name not in _MODEL_REGISTRY:
+            name = "NB2D"
+        allowed = _MODEL_REGISTRY if _allow_internal else PUBLIC_MODEL_NAMES
+        if name not in allowed:
             raise ValueError(
                 f"Unsupported model name: {name!r}. "
-                f"Choose from {sorted(_MODEL_REGISTRY)}.")
+                f"Choose from {sorted(allowed)}.")
         if dropout_rate != 0 and name != "BP3K":
             raise ValueError(
-                "dropout_rate is only supported for BP3K.")
+                "dropout_rate is only supported for BP3K, which is not a "
+                "public model name.")
 
         if feature_name is not None:
             # Imported lazily to keep models.py usable without numba at import time.
@@ -1616,7 +1615,9 @@ class sckModel:
                 config["target_sum"] = float(target_sum)
             config["name"] = _LEGACY_NAME_ALIASES.get(
                 config.get("name"), config.get("name"))
-            model = cls(**config)
+            # Checkpoints may carry any registry variant, including legacy
+            # comparators; loading is not the public model-name selector.
+            model = cls(**config, _allow_internal=True)
             model.model.load_state_dict(payload["state_dict"])
             return model
 
@@ -1637,6 +1638,7 @@ class sckModel:
             input_dim=resolved_dim,
             target_sum=1e4 if target_sum is None else float(target_sum),
             feature_name=feature_name,
+            _allow_internal=True,
         )
         model.model.load_state_dict(state_dict)
         return model
