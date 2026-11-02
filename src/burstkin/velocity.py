@@ -187,7 +187,7 @@ _smooth_velocity_field = smooth_velocity_field
 # -------------------- 2. Burst velocity computation --------------------
 
 def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unspliced",
-                           n_neighbors=30, n_pcs=30, min_ratio_g=0.002, min_r2=0.01,
+                           n_neighbors=30, n_pcs=30, min_ratio_g=0.0, min_r2=0.01,
                            min_gamma=0.01, max_genes=700, exclude_ribosomal=True,
                            n_top_genes=2000, hvg_min_shared_counts=20,
                            field_smooth_w=0.5, verbose=True):
@@ -205,7 +205,9 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
 
     Gene selection (scVelo-style key criteria + cap):
         1) shared HVG (scVelo 2000 seurat)
-        2) ratio_g > min_ratio_g
+        2) no ratio_g threshold by default (min_ratio_g=0.0; ratio_g remains in
+           the velocity formula but is no longer used to exclude stable,
+           high-expression genes such as globins)
         3) prediction R² > min_r2  (unspliced variance explained by the BP3 expectation)
         4) direction gamma > min_gamma  (smoothed unspliced~spliced slope, per-cell normalized)
         5) spliced/unspliced detection
@@ -223,8 +225,11 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
         Layer names holding raw spliced/unspliced.
     n_neighbors, n_pcs : int
         Used only when building the neighbor graph; existing connectivities are reused (as in the notebook).
-    min_ratio_g, min_r2, min_gamma : float
-        ratio/R²/directionality thresholds.
+    min_ratio_g : float, default=0.0
+        Optional ratio_g floor. The default 0.0 disables the ratio filter;
+        ratio_g is still used to compute the expected new-RNA fraction ne.
+    min_r2, min_gamma : float
+        Prediction-R² and directionality thresholds.
     max_genes : int
         Maximum number of retained velocity genes.
     exclude_ribosomal : bool
