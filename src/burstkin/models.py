@@ -99,6 +99,216 @@ class BetaPoissonIntegratorQuad(nn.Module):
 
         return torch.exp(log_final_prob)
 
+class BetaPoissonAnalytic(nn.Module):
+    r"""Analytic Beta-Poisson marginal likelihood via the confluent hypergeometric function.
+
+    Model:
+        X ~ Poisson(lambda * z),   z ~ Beta(alpha, beta)
+
+    Marginal probability:
+        P(x | alpha, beta, lambda)
+            = (alpha)_x / (alpha+beta)_x * lambda^x / x!
+              * 1F1(alpha+x; alpha+beta+x; -lambda)
+
+    Kummer transformation with a = alpha+x, b = alpha+beta+x:
+        1F1(a; b; -lambda) = e^{-lambda} 1F1(b-a; b; lambda)
+                           = e^{-lambda} 1F1(beta; alpha+beta+x; lambda).
+    The transformed series has only positive terms, so there is no alternating
+    cancellation and the whole PMF can be evaluated in log space:
+
+        log P(x) = lgamma(alpha+x) - lgamma(alpha)
+                   + lgamma(alpha+beta) - lgamma(alpha+beta+x)
+                   + x log lambda - lgamma(x+1) - lambda
+                   + log 1F1(beta; alpha+beta+x; lambda).
+
+    The series 1F1(beta; alpha+beta+x; lambda) = sum_k t_k has
+        t_0 = 1,  t_{k+1}/t_k = (beta+k)/(alpha+beta+x+k) * lambda/(k+1),
+    and needs O(lambda) terms.  For lambda > ``lam_series_max`` the asymptotic
+    expansion in 1/lambda is used instead:
+
+        e^{-lambda} 1F1(beta; b; lambda)
+          ~ Gamma(b)/Gamma(beta) lambda^{beta-b}
+            * sum_k (1-beta)_k (b-beta)_k / (k! lambda^k),   b-beta = alpha+x.
+
+    Samples whose asymptotic series has not converged fall back to the series.
+    Unlike the quadrature integrator this path does not need an alpha/beta
+    clamp; ``clamp_min`` is kept (default None) only for reproducibility.
+
+    Parameters
+    ----------
+    clamp_min : float or None
+        Optional lower clamp for alpha and beta (the production quadrature
+        uses 1e-2).  None (default) keeps the analytic expression exact.
+    lam_series_max : float, default 200
+        Above this lambda the asymptotic branch is attempted first.
+    k_asympt : int, default 40
+        Maximum number of asymptotic terms.
+    k_max : int, default 6000
+        Hard cap on positive-series terms (memory guard).
+    tol_log_tail : float, default 38
+        log tail tolerance used to choose the series length (float64); use a
+        smaller value (e.g. 18) in float32.
+    """
+
+    def __init__(self, clamp_min=None, lam_series_max=200.0, k_asympt=40,
+                 k_max=6000, tol_log_tail=38.0):
+        super().__init__()
+        self.clamp_min = clamp_min
+        self.lam_series_max = float(lam_series_max)
+        self.k_asympt = int(k_asympt)
+        self.k_max = int(k_max)
+        self.tol_log_tail = float(tol_log_tail)
+
+    # -- public API ---------------------------------------------------------
+    def forward_log_prob(self, alpha, beta, lambda1, x_obs):
+        """Log P(x | alpha, beta, lambda), shape (batch,)."""
+        if self.clamp_min is not None:
+            alpha = alpha.clamp(min=self.clamp_min)
+            beta = beta.clamp(min=self.clamp_min)
+        alpha = alpha.clamp(min=1e-30)
+        beta = beta.clamp(min=1e-30)
+        lam = lambda1.clamp(min=0.0, max=1e30)
+
+        lam_max = float(lam.max()) if lam.numel() else 0.0
+        if lam_max <= self.lam_series_max:
+            return self._log_prob_series(alpha, beta, lam, x_obs, lam_max)
+
+        series_mask = lam <= self.lam_series_max
+        if bool(series_mask.all()):
+            return self._log_prob_series(alpha, beta, lam, x_obs, lam_max)
+        lp = torch.empty_like(lam)
+        if bool(series_mask.any()):
+            idx = series_mask.nonzero(as_tuple=True)[0]
+            lp = lp.index_copy(
+                0, idx,
+                self._log_prob_series(alpha.index_select(0, idx),
+                                      beta.index_select(0, idx),
+                                      lam.index_select(0, idx),
+                                      x_obs.index_select(0, idx),
+                                      float(lam.index_select(0, idx).max())))
+        idx = (~series_mask).nonzero(as_tuple=True)[0]
+        a_a = alpha.index_select(0, idx)
+        b_a = beta.index_select(0, idx)
+        l_a = lam.index_select(0, idx)
+        x_a = x_obs.index_select(0, idx)
+        lp_a, converged = self._log_prob_asymptotic(a_a, b_a, l_a, x_a)
+        if not bool(converged.all()):
+            bad = (~converged).nonzero(as_tuple=True)[0]
+            lp_a = lp_a.index_copy(
+                0, bad,
+                self._log_prob_series(a_a.index_select(0, bad),
+                                      b_a.index_select(0, bad),
+                                      l_a.index_select(0, bad),
+                                      x_a.index_select(0, bad),
+                                      float(l_a.index_select(0, bad).max())))
+        return lp.index_copy(0, idx, lp_a)
+
+    def forward(self, alpha, beta, lambda1, x_obs):
+        """Probability, for compatibility with the quadrature integrator."""
+        return torch.exp(self.forward_log_prob(alpha, beta, lambda1, x_obs))
+
+    # -- branches -----------------------------------------------------------
+    def _log_prob_series(self, alpha, beta, lam, x_obs, lam_max):
+        dtype = alpha.dtype
+        device = alpha.device
+        n_terms = _bp_analytic_term_count(lam_max, self.tol_log_tail,
+                                          self.k_max)
+        k = torch.arange(1, n_terms + 1, dtype=dtype, device=device)
+        b = alpha + beta + x_obs
+        log_lam = torch.log(lam.clamp_min(1e-300))
+        log_incr = (torch.log(beta.unsqueeze(1) + (k - 1.0))
+                    - torch.log(b.unsqueeze(1) + (k - 1.0))
+                    + log_lam.unsqueeze(1) - torch.log(k))
+        log_cum = torch.cumsum(log_incr, dim=1)
+        log_terms = torch.cat(
+            [torch.zeros((alpha.shape[0], 1), dtype=dtype, device=device),
+             log_cum], dim=1)
+        log_S = torch.logsumexp(log_terms, dim=1)
+
+        log_pref = (torch.lgamma(alpha + x_obs) - torch.lgamma(alpha)
+                    + torch.lgamma(alpha + beta) - torch.lgamma(alpha + beta + x_obs)
+                    + x_obs * log_lam - torch.lgamma(x_obs + 1.0) - lam)
+        return log_pref + log_S
+
+    def _log_prob_asymptotic(self, alpha, beta, lam, x_obs):
+        dtype = alpha.dtype
+        device = alpha.device
+        K = self.k_asympt
+        k = torch.arange(1, K + 1, dtype=dtype, device=device)
+        b = alpha + beta + x_obs
+        amx = alpha + x_obs
+        log_lam = torch.log(lam)
+        # A zero factor (integer beta) is clamped so that log(0) does not
+        # produce NaN gradients; the forward value is unchanged.
+        abs1 = torch.abs(1.0 - beta.unsqueeze(1) + (k - 1.0)).clamp_min(1e-30)
+        abs2 = torch.abs(amx.unsqueeze(1) + (k - 1.0)).clamp_min(1e-30)
+        log_incr = (torch.log(abs1) + torch.log(abs2)
+                    - torch.log(k) - log_lam.unsqueeze(1))
+        sign_incr = torch.sign(1.0 - beta.unsqueeze(1) + (k - 1.0))
+        sign_incr = torch.where(sign_incr == 0, torch.ones_like(sign_incr), sign_incr)
+        signs = torch.cumprod(sign_incr, dim=1)
+        log_abs = torch.cumsum(log_incr, dim=1)
+        log_abs = torch.cat(
+            [torch.zeros((alpha.shape[0], 1), dtype=dtype, device=device),
+             log_abs], dim=1)
+        signs = torch.cat(
+            [torch.ones((alpha.shape[0], 1), dtype=dtype, device=device),
+             signs], dim=1)
+        pos = torch.where(signs > 0, log_abs, torch.full_like(log_abs, -float("inf")))
+        neg = torch.where(signs < 0, log_abs, torch.full_like(log_abs, -float("inf")))
+        log_pos = torch.logsumexp(pos, dim=1)
+        log_neg = torch.logsumexp(neg, dim=1)
+        # Clamp the exponent: a negative signed sum must not produce
+        # log(negative) = NaN, which would poison the autograd graph even
+        # though those rows are replaced by the series below.
+        d = torch.clamp(log_neg - log_pos, max=-1e-12)
+        log_sum = log_pos + torch.log1p(-torch.exp(d))
+        sgn = torch.where(log_pos >= log_neg, 1.0, -1.0)
+        # Applicable only when alpha+x is well below lambda; otherwise the
+        # positive series (one-sided truncation) is used.
+        conv = ((log_abs[:, -1] < (log_abs.max(dim=1).values - 35.0))
+                & (sgn > 0) & (amx <= 0.5 * lam))
+
+        log_pref = (torch.lgamma(b) - torch.lgamma(beta) + (beta - b) * log_lam)
+        logp = (log_pref + log_sum
+                + torch.lgamma(alpha + x_obs) - torch.lgamma(alpha)
+                + torch.lgamma(alpha + beta) - torch.lgamma(alpha + beta + x_obs)
+                + x_obs * log_lam - torch.lgamma(x_obs + 1.0))
+        conv = conv & torch.isfinite(logp)
+        logp = torch.where(conv, logp, torch.full_like(logp, float("nan")))
+        return logp, conv
+
+
+def _bp_analytic_term_count(lam_max, tol_log_tail=38.0, k_max=6000):
+    """Smallest K such that the positive-series relative tail is < e^-tol."""
+    import math
+    lm = float(lam_max)
+    if not math.isfinite(lm):
+        return int(k_max)
+    if lm <= 0.0:
+        return 8
+    log_lam = math.log(lm)
+    log_norm = -lm + 0.5 * math.log(2.0 * math.pi * lm) + tol_log_tail
+
+    def f(k):
+        kk = max(k, 1.0)
+        return kk * log_lam - math.lgamma(kk + 1.0) + log_norm
+
+    lo = max(1.0, lm)
+    if f(lo) <= 0.0:
+        return min(int(math.ceil(lo)) + 1, int(k_max))
+    hi = 2.0 * lo + 100.0
+    while f(hi) > 0 and hi < 200000.0:
+        hi *= 2.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if f(mid) > 0:
+            lo = mid
+        else:
+            hi = mid
+    return min(int(math.ceil(hi)) + 1, int(k_max))
+
+
 # -------------------- BetaPoisson-related --------------------
 class BetaPoissonIntegratorMC(nn.Module):
     r"""Monte Carlo integrator for the Beta-Poisson marginal likelihood.
@@ -517,7 +727,10 @@ class BetaPoissonNLLLoss3(_BaseParamNLLLoss):
     def __init__(self, l2_lambda=1e-4, smooth_lambda=1e-4, target_sum=1e4, dropout_rate=0):
         super().__init__(l2_lambda=l2_lambda, smooth_lambda=smooth_lambda,
                          target_sum=target_sum)
-        self.integrator = BetaPoissonIntegratorQuad()
+        # Analytic PMF; clamp_min=1e-2 keeps the historical parameter bounds,
+        # so this is a pure integrator swap.  Pass clamp_min=None to let the
+        # model explore alpha,beta < 1e-2 (the analytic form is finite there).
+        self.integrator = BetaPoissonAnalytic(clamp_min=1e-2)
         self.dropout_rate = dropout_rate
 
     def _bp_parameters(self, out, library_size):
@@ -529,6 +742,10 @@ class BetaPoissonNLLLoss3(_BaseParamNLLLoss):
 
     def _log_prob_from_output(self, out, x_obs, library_size):
         kon, koff, ksyn, lambda_eff = self._bp_parameters(out, library_size)
+        if hasattr(self.integrator, "forward_log_prob"):
+            log_prob = self.integrator.forward_log_prob(kon, koff, lambda_eff, x_obs)
+            # Keep the historical NLL floor so the change is only the integrator.
+            return torch.clamp(log_prob, min=-18.420680743952367)
         prob = self.integrator(kon, koff, lambda_eff, x_obs)
         return torch.log(torch.clamp(prob, 1e-8, 1.0))
 
