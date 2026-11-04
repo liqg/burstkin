@@ -18,10 +18,12 @@ Main functions:
 
 Reference: scripts/gastrulation_e75_velocity.ipynb (validated: 700 genes, coherence ~0.68)
 """
+import warnings
+from typing import List, Tuple
+
 import numpy as np
 import scanpy as sc
-from scipy.sparse import csr_matrix
-from typing import List, Tuple
+from scipy.sparse import csr_matrix, diags
 
 
 # -------------------- 1. Internal helpers --------------------
@@ -198,6 +200,130 @@ def run_moments(adata, n_pcs=30, n_neighbors=30):
 _run_moments = run_moments
 
 
+_MOMENT_NORM_MODES = ("per_layer", "total_median")
+
+
+def _moment_operator(adata, n_neighbors, n_pcs):
+    """Return scVelo's moments kNN operator for the current graph.
+
+    ``scv.pp.moments`` does not use the fuzzy connectivities directly: it
+    binarises the graph, forces a self connection (diagonal = 1) and
+    row-normalises, so each cell's smoothed value is the mean over itself plus
+    its neighbours.  When the graph stores more neighbours than requested,
+    scVelo keeps the top ``n_neighbors`` entries per row by connectivity
+    value.  This helper reproduces that operator exactly without running
+    ``scv.pp.moments``, which would renormalise pre-scaled spliced/unspliced
+    layers per layer.
+    """
+    if "connectivities" not in adata.obsp:
+        sc.tl.pca(adata, n_comps=n_pcs)
+        sc.pp.neighbors(adata, n_neighbors=n_neighbors, n_pcs=n_pcs)
+    C = adata.obsp["connectivities"].tocsr().copy()
+    C.sum_duplicates()
+    # scVelo only subsets when the requested k is smaller than the graph's
+    # declared k (0 when the metadata is absent -> keep the graph as is).
+    graph_k = adata.uns.get("neighbors", {}).get("params", {}).get(
+        "n_neighbors", 0)
+    if n_neighbors is not None and graph_k and n_neighbors < graph_k:
+        counts = np.diff(C.indptr)
+        n_keep = int(min(counts.min(), n_neighbors))
+        for row in np.flatnonzero(counts > n_keep):
+            lo, hi = C.indptr[row], C.indptr[row + 1]
+            order = np.argsort(C.data[lo:hi])[::-1]
+            C.data[lo + order[n_keep:]] = 0.0
+        C.eliminate_zeros()
+    C = (C > 0).astype(np.float32)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        C.setdiag(1.0)  # self is always included (scVelo behaviour)
+    deg = np.asarray(C.sum(1)).ravel()
+    deg[deg == 0] = 1.0
+    return (diags(1.0 / deg) @ C).astype(np.float32)
+
+
+def _total_median_moments(adata, universe_mask, n_neighbors, n_pcs):
+    """Smooth per-cell total-normalised spliced/unspliced counts.
+
+    For the HVG universe ``g``, ``T_cell = sum_g (spliced + unspliced)`` and
+    ``factor = median(T) / T`` is applied to *both* layers (one factor per
+    cell), so ``spliced_norm + unspliced_norm = median(T)`` and the raw
+    ``U / (S + U)`` fraction is preserved before smoothing.  Moments are
+    ``Ms = W @ spliced_norm`` and ``Mu = W @ unspliced_norm`` with ``W`` the
+    row-normalised scVelo moments operator (self included; see
+    :func:`_moment_operator`).  Only genes in ``universe_mask`` are
+    normalised or smoothed; the returned full-gene arrays are zero elsewhere.
+
+    Returns
+    -------
+    Ms, Mu : ndarray (n_obs, n_vars), float32
+        Full-gene smoothed moments (zero outside the universe).
+    ratio : ndarray (n_vars,), float64
+        Per-gene unspliced fraction from the summed moments, zero outside
+        the universe.
+    """
+    mask = np.asarray(universe_mask, dtype=bool)
+    idx = np.flatnonzero(mask)
+    if idx.size == 0:
+        raise ValueError(
+            "burstkin.velocity: moment_norm='total_median' requires a "
+            "non-empty HVG universe")
+    S = adata.layers["spliced"]
+    U = adata.layers["unspliced"]
+    S_h = S[:, idx]
+    U_h = U[:, idx]
+    sparse = hasattr(S_h, "tocsr")
+    if sparse:
+        S_h = S_h.tocsr()
+        U_h = U_h.tocsr()
+        T = np.asarray((S_h + U_h).sum(axis=1)).ravel().astype(np.float64)
+    else:
+        S_h = np.asarray(S_h)
+        U_h = np.asarray(U_h)
+        T = np.asarray(S_h + U_h, dtype=np.float64).sum(axis=1)
+    if not np.isfinite(T).all():
+        raise ValueError(
+            "burstkin.velocity: non-finite per-cell total HVG counts "
+            "in moment_norm='total_median'")
+    if (T <= 0).any():
+        bad = int(np.flatnonzero(T <= 0)[0])
+        raise ValueError(
+            "burstkin.velocity: cell "
+            f"{adata.obs_names[bad]!r} has zero total HVG counts "
+            f"(T = {T[bad]:g}); moment_norm='total_median' requires a "
+            "positive spliced+unspliced total in every cell")
+    m = float(np.median(T))
+    if not np.isfinite(m) or m <= 0:
+        raise ValueError(
+            "burstkin.velocity: median total HVG count is not positive and "
+            f"finite (m = {m:g}); moment_norm='total_median' is undefined")
+    factor = m / T
+    if sparse:
+        S_norm = S_h.multiply(factor[:, None]).tocsr()
+        U_norm = U_h.multiply(factor[:, None]).tocsr()
+    else:
+        S_norm = S_h * factor[:, None]
+        U_norm = U_h * factor[:, None]
+
+    W = _moment_operator(adata, n_neighbors, n_pcs)
+    Ms_h = W @ S_norm
+    Mu_h = W @ U_norm
+    if hasattr(Ms_h, "toarray"):
+        Ms_h = Ms_h.toarray()
+        Mu_h = Mu_h.toarray()
+    Ms_h = np.asarray(Ms_h, dtype=np.float32)
+    Mu_h = np.asarray(Mu_h, dtype=np.float32)
+
+    Ms = np.zeros((adata.n_obs, adata.n_vars), dtype=np.float32)
+    Mu = np.zeros_like(Ms)
+    Ms[:, idx] = Ms_h
+    Mu[:, idx] = Mu_h
+    ratio = np.zeros(adata.n_vars, dtype=np.float64)
+    u_sum = Mu_h.sum(axis=0, dtype=np.float64)
+    s_sum = Ms_h.sum(axis=0, dtype=np.float64)
+    ratio[idx] = u_sum / (u_sum + s_sum + 1e-10)
+    return Ms, Mu, ratio
+
+
 def _coherence_from(vb, adata):
     """Direction coherence: mean cosine between z-scored per-cell velocity and its kNN-mean direction."""
     vb = np.nan_to_num(vb).astype(np.float64)
@@ -252,7 +378,8 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
                            min_gamma=0.01, max_genes=700, exclude_ribosomal=True,
                            n_top_genes=2000, hvg_min_shared_counts=20,
                            field_smooth_w=0.5, verbose=True, hvg_mask=None,
-                           require_predictions=True):
+                           require_predictions=True,
+                           moment_norm="total_median"):
     """Compute per-cell-gene burst velocity and select velocity genes.
 
     Standardized residuals of the kNN-smoothed unspliced against the BP3 expectation
@@ -312,11 +439,27 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
         Explicit candidate universe (aligned with ``adata.var_names``).  Use this
         to pass the model's training HVG universe instead of recomputing the
         scVelo shared HVG.  When None the scVelo shared HVG is built as before.
+        For an already HVG-only object, pass an all-True mask so every gene is
+        used (``burst_velo`` does this).
     require_predictions : bool, default=True
         Intersect the candidate universe with genes that carry finite, positive
         kon/koff/ksyn predictions.  This keeps the gate universe aligned with the
         model universe (fixes the silent zero-prediction genes that otherwise
         consume the candidate budget).
+    moment_norm : {'per_layer', 'total_median'}, default='total_median'
+        Moment normalization.  ``'total_median'`` (default) uses one common
+        per-cell factor ``median(T) / T`` (with
+        ``T = spliced + unspliced`` summed over the HVG universe) for both
+        layers, so each cell's normalized HVG total equals ``median(T)`` and
+        ``U/(S+U)`` is preserved before smoothing.  The normalized layers are
+        smoothed with scVelo's moments graph operator (binarised
+        ``obsp['connectivities']``, self forced to one, row-normalised); only
+        HVG genes enter moments, ratio, gate and velocity.  For a full-gene
+        input, non-HVG velocity entries remain zero and their moments/ratio
+        are not computed.  ``layers['Ms']``/``layers['Mu']`` are written from
+        the total-median moments in this mode.  ``'per_layer'`` is the opt-in
+        legacy path: spliced and unspliced are independently library-size
+        normalized by scVelo before kNN smoothing.
 
     Returns
     -------
@@ -330,6 +473,10 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
         var['velocity_detected_spliced'|'velocity_detected_unspliced'] (bool, value-based),
         obs['velocity'] (per-cell mean velocity).
     """
+    if moment_norm not in _MOMENT_NORM_MODES:
+        raise ValueError(
+            "burstkin.velocity: moment_norm must be one of "
+            f"{_MOMENT_NORM_MODES}, got {moment_norm!r}")
     _check_required(adata, spliced_key, unspliced_key)
     if spliced_key != "spliced":
         adata.layers["spliced"] = adata.layers[spliced_key]
@@ -369,10 +516,21 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
     det_u = _detected_from_raw(uns_raw)
     det_s = _detected_from_raw(spl_raw)
 
-    # 3) kNN smoothing
-    uns_s, spl_s = _run_moments(adata, n_pcs, n_neighbors)
-    total_s = uns_s + spl_s
-    ratio_g = uns_s.sum(axis=0) / (total_s.sum(axis=0) + 1e-10)
+    # 3) kNN smoothing.  The default per-layer branch is the existing scVelo
+    #    moments path, unchanged.  The opt-in total-median branch applies one
+    #    per-cell factor to both layers over the HVG universe and smooths it
+    #    with the same moments graph operator (never scVelo moments on
+    #    pre-scaled layers, which would renormalise each layer again).
+    if moment_norm == "per_layer":
+        uns_s, spl_s = _run_moments(adata, n_pcs, n_neighbors)
+        total_s = uns_s + spl_s
+        ratio_g = uns_s.sum(axis=0) / (total_s.sum(axis=0) + 1e-10)
+    else:
+        Ms_tn, Mu_tn, ratio_g = _total_median_moments(
+            adata, shared_hvg, n_neighbors, n_pcs)
+        spl_s, uns_s = Ms_tn, Mu_tn
+        adata.layers["Ms"] = Ms_tn
+        adata.layers["Mu"] = Mu_tn
 
     # 4) burst velocity formula
     kon = adata.layers["kon"]
