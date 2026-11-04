@@ -1519,6 +1519,11 @@ class sckModel:
             if not isinstance(loss_kwargs, dict):
                 raise TypeError("loss_kwargs must be a dict or None")
             loss_overrides.update(loss_kwargs)
+        if "target_sum" in loss_overrides:
+            raise ValueError(
+                "target_sum must be passed directly to sckModel(...), not "
+                "through loss_kwargs; burstkin.train fixes it to "
+                "median(library_size) for the velocity null.")
         prior_keys = {"prior_b_mean", "prior_b_sd", "prior_b_weight"}
         unsupported = prior_keys.intersection(loss_overrides)
         if unsupported and name not in PRIOR_MODEL_NAMES:

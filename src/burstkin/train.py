@@ -96,7 +96,11 @@ def train(
     lr : float, default=3e-3
         Adam optimizer learning rate.
     target_sum : float, optional
-        Target value for library size normalization. If None, uses the median of library_size.
+        Deprecated as a free parameter. It is fixed to
+        ``median(adata.obs['library_size'])`` so the model's depth reference
+        matches the velocity null. If provided, it must equal that median
+        within 1e-6; otherwise a ValueError is raised. The effective value is
+        stored in ``adata.uns['burstkin_target_sum']`` for velocity.
     min_nonzero_rate : float, default=0.01
         Minimum non-zero expression fraction per gene among sampled cells; genes below this are skipped.
     l2_lambda : float, default=1e-4
@@ -178,9 +182,22 @@ def train(
             raise ValueError("train_cells contains an out-of-range cell index")
         n_train_cells = train_cell_indices.size
 
-    if target_sum is None:
-        # target_sum = np.percentile(adata.obs['library_size'], 75)
-        target_sum = np.median(adata.obs['library_size'])
+    # The model's depth reference must match the velocity null: both use the
+    # median total library size of this dataset.  Do not allow an arbitrary
+    # override; a mismatch silently rescales ne and invalidates raw-R^2.
+    target_sum_required = float(np.median(adata.obs['library_size']))
+    if not np.isfinite(target_sum_required) or target_sum_required <= 0:
+        raise ValueError(
+            "median(adata.obs['library_size']) must be finite and positive "
+            "to define the velocity null")
+    if target_sum is not None and not np.isclose(
+            float(target_sum), target_sum_required, rtol=1e-6, atol=1e-6):
+        raise ValueError(
+            "target_sum is fixed to median(library_size)="
+            f"{target_sum_required:.6g} for the velocity null; got "
+            f"{float(target_sum):.6g}. Pass None or the same median.")
+    target_sum = target_sum_required
+    adata.uns["burstkin_target_sum"] = float(target_sum)
 
     # --- Model / feature defaults and loss overrides ---
     if model_name is None:
@@ -197,6 +214,10 @@ def train(
     input_dim = extractor_dim
 
     loss_kwargs = dict(loss_kwargs or {})
+    if "target_sum" in loss_kwargs:
+        raise ValueError(
+            "target_sum must not be passed through loss_kwargs; it is fixed "
+            "to median(library_size) for the velocity null")
     prior_overrides = {
         "prior_b_weight": prior_b_weight,
         "prior_b_mean": prior_b_mean,

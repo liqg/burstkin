@@ -61,11 +61,70 @@ def _exclude_ribo(adata):
     ])
 
 
+def _detected_from_raw(layer):
+    """Value-based detection mask from raw counts.
+
+    A gene is detected when at least one cell stores a *positive* count.
+    ``getnnz`` must not be used here: StarSolo/10x Matrix Market files store
+    explicit zeros, so ``getnnz > 0`` counts unobserved genes as detected
+    (GSE226097: 4,635/20,633 all-zero genes have ``getnnz > 0``).
+
+    Works for both sparse and dense layers without densifying.
+    """
+    if hasattr(layer, "tocsr"):
+        X = layer.tocsr()
+        return np.asarray((X > 0).sum(axis=0)).ravel() > 0
+    return (np.asarray(layer) > 0).any(axis=0)
+
+
+def _prediction_mask(adata, keys=("kon", "koff", "ksyn")):
+    """Genes with usable burst-parameter predictions.
+
+    ``burstkin.predict`` writes exact zeros outside the model's gene universe,
+    so an all-zero parameter column means "not predicted" rather than "zero
+    transcription".  kon and ksyn must be finite and positive in at least one
+    cell; koff must be finite and non-negative (koff = 0 is a valid stable
+    transcript, so it is not by itself a non-prediction).  This mask aligns the
+    gate's candidate universe with the model universe; without it the gate can
+    spend its whole candidate budget on genes that have no predictions.
+    """
+    n = adata.n_vars
+    pred = np.ones(n, dtype=bool)
+    for key in keys:
+        X = adata.layers[key]
+        if hasattr(X, "tocsr"):
+            X = X.tocsr()
+            finite = np.ones(n, dtype=bool)
+            nonfinite = ~np.isfinite(X.data)
+            if nonfinite.any():
+                finite[np.unique(X.indices[nonfinite])] = False
+            if key == "koff":
+                negative = np.zeros(n, dtype=bool)
+                neg = X.data < 0
+                if neg.any():
+                    negative[np.unique(X.indices[neg])] = True
+                pred &= finite & ~negative
+            else:
+                pos = np.asarray((X > 0).sum(axis=0)).ravel() > 0
+                pred &= pos & finite
+        else:
+            X = np.asarray(X)
+            finite = np.isfinite(X).all(axis=0)
+            if key == "koff":
+                pred &= finite & (X >= 0).all(axis=0)
+            else:
+                pred &= finite & (X > 0).any(axis=0)
+    return pred
+
+
 def _build_shared_hvg(adata, n_top_genes, hvg_min_shared_counts):
     """Reproduce the notebook's scVelo shared-HVG pipeline.
 
     Run on a temporary AnnData of total=spliced+unspliced:
     filter_genes -> normalize_per_cell -> log1p -> highly_variable_genes(seurat).
+
+    The temporary object keeps the raw layers sparse (no dense copy of the
+    transcriptome); the numerical result is unchanged.
 
     Returns
     -------
@@ -75,14 +134,16 @@ def _build_shared_hvg(adata, n_top_genes, hvg_min_shared_counts):
         Normalized temporary object (scvelo_overlap reuses it for scVelo's independent selection).
     """
     import scvelo as scv
-    uns_raw = _as_dense(adata.layers["unspliced"])
-    spl_raw = _as_dense(adata.layers["spliced"])
-    total = spl_raw + uns_raw
-    tmp = sc.AnnData(X=csr_matrix(total.astype(np.float32)))
+    spl = adata.layers["spliced"]
+    uns = adata.layers["unspliced"]
+    spl = spl.tocsr() if hasattr(spl, "tocsr") else csr_matrix(np.asarray(spl))
+    uns = uns.tocsr() if hasattr(uns, "tocsr") else csr_matrix(np.asarray(uns))
+    total = (spl + uns).astype(np.float32).tocsr()
+    tmp = sc.AnnData(X=total)
     tmp.obs_names = adata.obs_names
     tmp.var_names = adata.var_names
-    tmp.layers["spliced"] = csr_matrix(spl_raw.astype(np.float32))
-    tmp.layers["unspliced"] = csr_matrix(uns_raw.astype(np.float32))
+    tmp.layers["spliced"] = csr_matrix(spl.astype(np.float32))
+    tmp.layers["unspliced"] = csr_matrix(uns.astype(np.float32))
     # official scVelo preprocessing (0.3.4: filter_and_normalize does not log, no n_top_genes)
     scv.pp.filter_and_normalize(tmp, min_shared_counts=hvg_min_shared_counts)
     sc.pp.log1p(tmp)
@@ -190,7 +251,8 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
                            n_neighbors=30, n_pcs=30, min_ratio_g=0.0, min_r2=0.01,
                            min_gamma=0.01, max_genes=700, exclude_ribosomal=True,
                            n_top_genes=2000, hvg_min_shared_counts=20,
-                           field_smooth_w=0.5, verbose=True):
+                           field_smooth_w=0.5, verbose=True, hvg_mask=None,
+                           require_predictions=True):
     """Compute per-cell-gene burst velocity and select velocity genes.
 
     Standardized residuals of the kNN-smoothed unspliced against the BP3 expectation
@@ -204,13 +266,16 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
     ne = rho·mu. The variance therefore has no 1/rho factor.
 
     Gene selection (scVelo-style key criteria + cap):
-        1) shared HVG (scVelo 2000 seurat)
+        1) shared HVG (scVelo 2000 seurat) and, by default, the model universe
+           (genes with finite, positive kon/koff/ksyn predictions)
         2) no ratio_g threshold by default (min_ratio_g=0.0; ratio_g remains in
            the velocity formula but is no longer used to exclude stable,
            high-expression genes such as globins)
-        3) prediction R² > min_r2  (unspliced variance explained by the BP3 expectation)
+        3) prediction R² > min_r2  (unspliced variance explained by the BP3 expectation);
+           degenerate genes (zero unspliced, constant smoothed profile) have
+           R² = NaN and are excluded
         4) direction gamma > min_gamma  (smoothed unspliced~spliced slope, per-cell normalized)
-        5) spliced/unspliced detection
+        5) value-based spliced/unspliced detection (explicit zeros are not detections)
         6) exclude ribosomal genes (optional)
         7) keep at most max_genes (ranked by cross-cell std)
 
@@ -221,6 +286,9 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
         layers[spliced_key]/[unspliced_key] (raw counts),
         obs['library_size'] or layers['counts'] (preprocess_data output),
         obsp['connectivities'] (optional; a graph is built automatically if absent).
+        If ``adata.uns['burstkin_target_sum']`` is present (burstkin.train
+        writes it), it must equal ``median(library_size)``; this is the depth
+        reference shared with the model's velocity null.
     spliced_key, unspliced_key : str
         Layer names holding raw spliced/unspliced.
     n_neighbors, n_pcs : int
@@ -235,11 +303,20 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
     exclude_ribosomal : bool
         Whether to exclude ribosomal genes (RPS/RPL/MRPS/MRPL).
     n_top_genes, hvg_min_shared_counts : int
-        scVelo shared-HVG parameters.
+        scVelo shared-HVG parameters (ignored when `hvg_mask` is given).
     field_smooth_w : float
         V2 velocity-field smoothing weight (0 disables; 0.5 default: v_s=0.5·v+0.5·kNN mean,
         gene-space connectivities-weighted). Main swirl remedy, kills sub-neighborhood residual sign flips.
     verbose : bool
+    hvg_mask : ndarray[bool] or None, optional
+        Explicit candidate universe (aligned with ``adata.var_names``).  Use this
+        to pass the model's training HVG universe instead of recomputing the
+        scVelo shared HVG.  When None the scVelo shared HVG is built as before.
+    require_predictions : bool, default=True
+        Intersect the candidate universe with genes that carry finite, positive
+        kon/koff/ksyn predictions.  This keeps the gate universe aligned with the
+        model universe (fixes the silent zero-prediction genes that otherwise
+        consume the candidate budget).
 
     Returns
     -------
@@ -247,6 +324,10 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
         Writes in place layers['velocity'] (full gene space, 0 outside the mask),
         var['velocity_genes'] (bool), var['velocity_r2'|'velocity_gamma'|'velocity_std'],
         var['velocity_hvg'] (bool, scVelo shared HVG), var['velocity_ratio_g'],
+        var['velocity_predicted'] (bool, usable kon/koff/ksyn),
+        var['velocity_candidate'] (bool, hvg & predicted),
+        var['velocity_degenerate'] (bool, R^2 undefined),
+        var['velocity_detected_spliced'|'velocity_detected_unspliced'] (bool, value-based),
         obs['velocity'] (per-cell mean velocity).
     """
     _check_required(adata, spliced_key, unspliced_key)
@@ -255,14 +336,38 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
     if unspliced_key != "unspliced":
         adata.layers["unspliced"] = adata.layers[unspliced_key]
 
-    # 1) Shared HVG
-    shared_hvg, _ = _build_shared_hvg(adata, n_top_genes, hvg_min_shared_counts)
+    # 1) Candidate universe: explicit mask if given, else scVelo shared HVG.
+    #    The universe must be aligned with the model prediction universe,
+    #    otherwise genes without kon/koff/ksyn enter the gate with ne=0 and
+    #    either fail R^2 for the wrong reason or (if degenerate) pass spuriously.
+    if hvg_mask is None:
+        shared_hvg, _ = _build_shared_hvg(adata, n_top_genes, hvg_min_shared_counts)
+    else:
+        shared_hvg = np.asarray(hvg_mask, dtype=bool).copy()
+        if shared_hvg.shape != (adata.n_vars,):
+            raise ValueError(
+                "burstkin.velocity: hvg_mask must have shape (n_vars,), got "
+                f"{shared_hvg.shape} vs ({adata.n_vars},)")
+    pred_mask = (_prediction_mask(adata) if require_predictions
+                 else np.ones(adata.n_vars, dtype=bool))
+    cand_mask = shared_hvg & pred_mask
+    if verbose and require_predictions:
+        n_hvg = int(shared_hvg.sum())
+        print(f"  candidate universe: {int(cand_mask.sum())} genes "
+              f"(shared HVG {n_hvg}, predicted {int(pred_mask.sum())}, "
+              f"HVG x predicted {int(cand_mask.sum())})")
+        if n_hvg and cand_mask.sum() < 0.5 * n_hvg:
+            print("  WARNING: prediction coverage of the HVG universe is below "
+                  "50% — the gate is restricted to the model universe; pass "
+                  "hvg_mask to evaluate a different candidate set")
 
-    # 2) raw detection gate (must precede moments, uses raw counts; float32 is enough, saves memory on many genes)
-    uns_raw = _as_dense(adata.layers["unspliced"]).astype(np.float32)
-    spl_raw = _as_dense(adata.layers["spliced"]).astype(np.float32)
-    det_u = (uns_raw > 0).any(axis=0)
-    det_s = (spl_raw > 0).any(axis=0)
+    # 2) raw detection gate (must precede moments, uses raw counts; float32 is
+    #    enough, saves memory on many genes).  Value-based: explicit zeros are
+    #    not detections (getnnz would count them).
+    uns_raw = adata.layers["unspliced"]
+    spl_raw = adata.layers["spliced"]
+    det_u = _detected_from_raw(uns_raw)
+    det_s = _detected_from_raw(spl_raw)
 
     # 3) kNN smoothing
     uns_s, spl_s = _run_moments(adata, n_pcs, n_neighbors)
@@ -278,7 +383,26 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
         lib = _as_dense(adata.obs["library_size"].values[:, None])
     else:
         lib = _as_dense(adata.layers["counts"]).sum(axis=1, keepdims=True)
-    ts = float(np.median(lib))
+    # The model and velocity must share one depth reference.  Training stores
+    # median(library_size) in adata.uns['burstkin_target_sum']; enforce that it
+    # equals this object's median before using it.  A mismatch would rescale
+    # ne and invalidate the raw-R^2 null.
+    ts_median = float(np.median(lib))
+    stored_target = adata.uns.get("burstkin_target_sum", None)
+    if stored_target is None:
+        ts = ts_median
+    else:
+        ts = float(stored_target)
+        if not np.isfinite(ts) or ts <= 0:
+            raise ValueError(
+                "adata.uns['burstkin_target_sum'] must be finite and positive")
+        if not np.isclose(ts, ts_median, rtol=1e-6, atol=1e-6):
+            raise ValueError(
+                "adata.uns['burstkin_target_sum'] = "
+                f"{ts:.6g} does not match median(library_size) = "
+                f"{ts_median:.6g}. The velocity null requires the model's "
+                "training target_sum to equal the median total library of "
+                "this object; use matching data or remove the stale key.")
     flux = ksyn * pon * (lib / ts)
     ne = flux * ratio_g[np.newaxis, :]
     # Binomial thinning: Var[new] = rho*mu + rho^2*mu^2*c = ne + ne^2*c.
@@ -288,15 +412,32 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
 
     # 5) scVelo-style key criteria
     vg_mask = ratio_g > min_ratio_g
-    ss_tot = ((uns_s - uns_s.mean(axis=0)) ** 2).sum(axis=0) + 1e-10
+    ss_tot = ((uns_s - uns_s.mean(axis=0)) ** 2).sum(axis=0)
     ss_res = ((uns_s - ne) ** 2).sum(axis=0)
-    r2_g = 1.0 - ss_res / ss_tot
+    # Degenerate genes: no unspliced counts at all, a constant smoothed
+    # profile (zero variance -> 0/0), or non-finite values.  Their R^2 is
+    # undefined; set it to NaN instead of "1 - 0/1e-10 = 1.0".
+    u_sum_raw = np.asarray(uns_raw.sum(axis=0)).ravel()
+    mu_max = np.abs(uns_s).max(axis=0)
+    mu_range = uns_s.max(axis=0) - uns_s.min(axis=0)
+    # Relative tolerance: a constant profile picks up ~1e-7 float32 noise after
+    # kNN smoothing, so `range == 0` alone would miss it.
+    constant = mu_range <= 1e-6 * np.maximum(1.0, mu_max)
+    degenerate = ((u_sum_raw <= 0)
+                  | constant
+                  | ~np.isfinite(uns_s).all(axis=0)
+                  | ~np.isfinite(ne).all(axis=0))
+    r2_g = np.full(adata.n_vars, np.nan, dtype=np.float64)
+    ok = ~degenerate
+    if ok.any():
+        r2_g[ok] = 1.0 - ss_res[ok] / (ss_tot[ok] + 1e-10)
     uns_n = uns_s / (uns_s.sum(axis=1, keepdims=True) + 1e-10)
     spl_n = spl_s / (spl_s.sum(axis=1, keepdims=True) + 1e-10)
     gamma_g = (spl_n * uns_n).sum(axis=0) / ((spl_n * spl_n).sum(axis=0) + 1e-10)
-    velo_key = (r2_g > min_r2) & (gamma_g > min_gamma) & det_u & det_s
+    velo_key = ((r2_g > min_r2) & np.isfinite(r2_g)
+                & (gamma_g > min_gamma) & det_u & det_s)
     excl = _exclude_ribo(adata) if exclude_ribosomal else np.zeros(adata.n_vars, bool)
-    mask_v = shared_hvg & vg_mask & ~excl & velo_key
+    mask_v = cand_mask & vg_mask & ~excl & velo_key
 
     # 6) cap ≤ max_genes (by cross-cell std; do not argsort globally or -1 entries get picked)
     gvs = np.nanstd(v_burst, axis=0)
@@ -320,6 +461,11 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
     adata.var["velocity_gamma"] = gamma_g
     adata.var["velocity_std"] = gvs
     adata.var["velocity_hvg"] = shared_hvg       # scVelo shared HVG (for scVelo's independent selection)
+    adata.var["velocity_predicted"] = pred_mask  # usable kon/koff/ksyn
+    adata.var["velocity_candidate"] = cand_mask  # hvg & predicted
+    adata.var["velocity_degenerate"] = degenerate  # r2 undefined (NaN)
+    adata.var["velocity_detected_spliced"] = det_s    # value-based
+    adata.var["velocity_detected_unspliced"] = det_u  # value-based
     adata.var["velocity_ratio_g"] = ratio_g      # smoothed unspliced ratio (reused for diagnostics)
     if mask_v.sum() == 0:
         adata.obs["velocity"] = np.nan
@@ -331,8 +477,11 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
     if verbose:
         coh = _coherence_from(v_full[:, mask_v], adata)
         print(f"burst velocity genes: {mask_v.sum()}  v>0: {(vc > 0).mean() * 100:.0f}%")
-        print(f"  r2_g>{min_r2}: {(r2_g > min_r2).sum()}  "
-              f"gamma_g>{min_gamma}: {(gamma_g > min_gamma).sum()}")
+        finite_r2 = np.isfinite(r2_g)
+        print(f"  r2_g>{min_r2}: {int(((r2_g > min_r2) & finite_r2).sum())} "
+              f"(of {int(finite_r2.sum())} finite; "
+              f"{int(degenerate.sum())} degenerate set to NaN)  "
+              f"gamma_g>{min_gamma}: {int((gamma_g > min_gamma).sum())}")
         print(f"  coherence: {coh:.4f} (field_smooth_w={field_smooth_w}, scVelo reference ~0.71)")
     return adata
 
