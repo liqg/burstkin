@@ -17,6 +17,7 @@ Main modules:
     spatial  spatial autocorrelation analysis (Moran's I)
     debulk   pseudo-bulk simulation and deconvolution (experimental)
     velocity burst velocity inference and scVelo integration (moments/stream/overlap)
+    burst_velo one-call HVG-only pipeline from raw counts to burst velocity
     denoise  derived burst quantities (F, B, pon) and denoised expression
     nulls    strict-null BP3 resampling and per-gene count shuffling
     metrics  calibration, reconstruction error, kNN retention and shuffle curves
@@ -57,3 +58,4 @@ from .velocity_metrics import (cross_boundary_correctness, inner_cluster_coh,
                                velocity_consistency, lineage_consistency,
                                top_target_accuracy)
 from .lineage import interweave_matrix, enrichment_matrix, orient_edges
+from .burst_velo import burst_velo

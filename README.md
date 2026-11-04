@@ -25,6 +25,26 @@ den = burstkin.denoised_expression(adata)     # mu_norm, mu_count, flux
 BP3K, BP3D, BP3R, NB2D and NB2R. `use_fast=False` selects the gene-parallel
 reference path explicitly.
 
+### One-call HVG-only burst velocity
+
+`burst_velo` selects HVGs, builds a lean HVG-only object, trains and predicts
+only on those genes, and computes burst velocity:
+
+```python
+# AnnData with raw layers "spliced" / "unspliced"
+adata_velo = burstkin.burst_velo(adata)
+
+# Separate cells x genes count matrices (sparse or dense)
+adata_velo, model = burstkin.burst_velo(
+    spliced, unspliced, var_names=genes, obs_names=cells, return_model=True)
+```
+
+Defaults: `n_hvg=3000`, `n_pcs=50`, `model="NB2D"`, `max_genes=700`,
+`velocity_n_neighbors=30`. Library size is computed from the full input
+before HVG subsetting, and the returned object maps back to the full gene
+space via `uns['burst_velo_hvg_mask']` and
+`uns['burst_velo_full_var_names']`.
+
 ## Model
 
 BP3: `X ~ Poisson(z * ksyn * lib / target_sum)`, `z ~ Beta(kon, koff)`.
