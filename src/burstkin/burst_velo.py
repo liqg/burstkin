@@ -13,8 +13,9 @@ matrices.  Matrices must be oriented with cells as rows and genes as columns;
 passing annotation names that match the other axis raises an explicit error
 instead of silently transposing the data.
 
-Defaults: ``n_pcs=50``, ``n_hvg=3000``, ``model="NB2D"``,
-``n_neighbors=100``, ``velocity_n_neighbors=30``, ``max_epochs=600``,
+Defaults: ``n_pcs=50``, ``n_hvg=3000``, ``min_shared_counts=20``,
+``exclude_mt_ribo=True``, ``model="NB2D"``, ``n_neighbors=100``,
+``velocity_n_neighbors=30``, ``max_epochs=600``,
 ``max_genes=700``, ``compute_umap=True``, ``compute_clusters=True`` and
 ``leiden_resolution=1.0``.
 
@@ -95,6 +96,8 @@ from __future__ import annotations
 
 import time
 import warnings
+
+import re
 
 import numpy as np
 import pandas as pd
@@ -266,58 +269,77 @@ def _resolve_input(data, unspliced, spliced_key, unspliced_key,
     return spliced, unspliced_mat, obs_index, var_index
 
 
-def _full_library_size(spliced, unspliced, library_size, n_cells):
-    """Compute or validate the full-input library size.
+def _cell_totals(spliced, unspliced):
+    """Per-cell spliced + unspliced totals (float64)."""
+    return (np.asarray(spliced.sum(axis=1)).ravel().astype(np.float64)
+            + np.asarray(unspliced.sum(axis=1)).ravel().astype(np.float64))
 
-    The library size is deliberately computed before any HVG subsetting:
-    ``burstkin.train`` fixes ``target_sum = median(library_size)``, and the
-    velocity null must share this depth reference.
-    """
-    if library_size is None:
-        lib = (np.asarray(spliced.sum(axis=1)).ravel().astype(np.float64)
-               + np.asarray(unspliced.sum(axis=1)).ravel().astype(np.float64))
-    else:
-        if sp.issparse(library_size):
-            raise TypeError("library_size must be a 1-D array, not sparse")
-        lib = np.asarray(library_size, dtype=np.float64).ravel()
-        if lib.size != n_cells:
-            raise ValueError(
-                f"library_size has length {lib.size}, expected n_cells="
-                f"{n_cells}")
-        if not np.isfinite(lib).all():
-            raise ValueError("library_size contains non-finite values")
-        if np.any(lib <= 0):
-            bad = np.flatnonzero(lib <= 0)[:5].tolist()
-            raise ValueError(
-                "library_size must be positive for every cell; "
-                f"first offending cells: {bad}")
-    if not np.isfinite(lib).all():
-        raise ValueError("computed library_size contains non-finite values")
-    zero = np.flatnonzero(lib <= 0)
-    if zero.size:
+
+def _validate_library_size(library_size, n_cells):
+    """Validate an explicit per-cell library size."""
+    if sp.issparse(library_size):
+        raise TypeError("library_size must be a 1-D array, not sparse")
+    lib = np.asarray(library_size, dtype=np.float64).ravel()
+    if lib.size != n_cells:
         raise ValueError(
-            "all-zero cells found (spliced + unspliced total is 0); "
-            f"first offending cells: {zero[:5].tolist()}")
+            f"library_size has length {lib.size}, expected n_cells="
+            f"{n_cells}")
+    if not np.isfinite(lib).all():
+        raise ValueError("library_size contains non-finite values")
+    bad = np.flatnonzero(lib <= 0)
+    if bad.size:
+        raise ValueError(
+            "library_size must be positive for every cell; "
+            f"first offending cells: {bad[:5].tolist()}")
     return lib
 
 
 # -------------------- HVG selection / lean preprocessing --------------------
-def _select_hvg(spliced, unspliced, n_hvg, target_sum, verbose):
+def _mt_ribo_gene_mask(var_index):
+    """Boolean mask for mitochondrial and structural ribosomal genes.
+
+    Mitochondrial genes start with ``mt-``/``mt_`` (case-insensitive).
+    Ribosomal genes use the strict ``RPS/RPL/MRPS/MRPL`` + digit rule so
+    kinases such as ``rps6kb1a`` are retained.
+    """
+    names = [str(x).lower() for x in var_index]
+    mt = np.array(
+        [n.startswith(("mt-", "mt_")) for n in names], dtype=bool)
+    ribo = np.array(
+        [re.match(r"^(rps|rpl|mrps|mrpl)\d", n) is not None
+         and not re.match(r"^(rps6k|rps19bp1)", n)
+         for n in names], dtype=bool)
+    return mt, ribo
+
+
+def _select_hvg(spliced, unspliced, n_hvg, target_sum, verbose,
+                exclude_mask=None):
     """Select HVGs from log-normalized total counts (Seurat flavor).
 
-    All-zero genes are filtered first.  If the requested ``n_hvg`` exceeds
-    the number of expressed genes, all expressed genes are used and a
-    warning is issued.
+    All-zero genes are filtered first.  If ``exclude_mask`` is given those
+    genes are removed before HVG selection.  If the requested ``n_hvg``
+    exceeds the number of expressed genes, all expressed genes are used and
+    a warning is issued.
     """
     gene_total = (np.asarray(spliced.sum(axis=0)).ravel().astype(np.float64)
                   + np.asarray(unspliced.sum(axis=0)).ravel()
                   .astype(np.float64))
     expressed = gene_total > 0
+    if exclude_mask is not None:
+        exclude_mask = np.asarray(exclude_mask, dtype=bool)
+        if exclude_mask.shape != expressed.shape:
+            raise ValueError(
+                "exclude_mask must have shape (n_genes,), got "
+                f"{exclude_mask.shape} vs {expressed.shape}")
+        n_excluded = int((expressed & exclude_mask).sum())
+        expressed &= ~exclude_mask
+    else:
+        n_excluded = 0
     n_available = int(expressed.sum())
     if n_available < 2:
         raise ValueError(
             "at least 2 expressed genes are required for HVG selection; "
-            f"found {n_available}")
+            f"found {n_available} after excluding {n_excluded} MT/ribo genes")
     expressed_idx = np.flatnonzero(expressed)
 
     if n_hvg is None:
@@ -373,7 +395,8 @@ def _build_working_adata(spliced, unspliced, hvg_idx, obs_index, var_index,
     uns_hvg = unspliced[:, hvg_idx].tocsr().astype(np.float32)
     counts = (spl_hvg + uns_hvg).tocsr()
 
-    # Normalize total HVG counts to the *full-input* median library size.
+    # Normalize total HVG counts to the median selected-HVG library size
+    # (target_sum), the same depth reference used by the model and velocity.
     row_sums = np.asarray(counts.sum(axis=1)).ravel().astype(np.float64)
     scale = np.zeros(n_cells, dtype=np.float64)
     np.divide(float(target_sum), row_sums, out=scale, where=row_sums > 0)
@@ -869,6 +892,8 @@ def burst_velo(
     obs_names=None,
     n_pcs=50,
     n_hvg=3000,
+    min_shared_counts=20,
+    exclude_mt_ribo=True,
     model="NB2D",
     max_genes=700,
     n_neighbors=100,
@@ -917,6 +942,16 @@ def burst_velo(
         Number of highly variable genes selected on log-normalized total
         counts (spliced + unspliced, Seurat flavor).  All-zero genes are
         excluded first.  ``None`` keeps all expressed genes.
+    min_shared_counts : int or None, default 20
+        Minimum shared spliced+unspliced counts for a HVG to be eligible as
+        a velocity gene.  This is applied in the
+        :func:`burstkin.velocity.compute_burst_velocity` gate, not during
+        HVG selection.  Shared counts are summed only in cells where both
+        layers are positive.  ``0`` or ``None`` disables this filter.
+    exclude_mt_ribo : bool, default True
+        Remove mitochondrial genes (``mt-``/``mt_`` prefix) and structural
+        ribosomal genes (strict ``RPS/RPL/MRPS/MRPL`` + digit rule) from the
+        gene universe before HVG selection.
     model : {"NB2D", "BP3R"}, default "NB2D"
         Public burst model passed to :func:`burstkin.train`.
     max_genes : int or None, default 700
@@ -939,9 +974,12 @@ def burst_velo(
     device : str, optional
         Training device (``"cuda"`` / ``"cpu"``); auto-detected when None.
     library_size : array-like, optional
-        Precomputed full-input library size per cell.  When None, it is
-        computed as ``spliced.sum(1) + unspliced.sum(1)`` *before* HVG
-        subsetting.
+        Per-cell library size used as the model depth factor.  When None it
+        is computed from the *selected HVG counts* as
+        ``spliced.sum(1) + unspliced.sum(1)`` after HVG selection, matching
+        the total-median moments and the velocity null.  An explicit vector
+        is used as given; supply it on the same selected-HVG scale unless
+        you deliberately want a different depth reference.
     compute_umap : bool, default True
         Compute ``obsm['X_umap']`` and, after the velocity step, the UMAP
         velocity embedding ``obsm['velocity_umap']``.  Set to False to skip
@@ -999,6 +1037,13 @@ def burst_velo(
         raise TypeError("spliced_key and unspliced_key must be strings")
     n_pcs = _positive_int(n_pcs, "n_pcs")
     requested_hvg = _optional_positive_int(n_hvg, "n_hvg")
+    if min_shared_counts is not None:
+        if not _is_int(min_shared_counts):
+            raise TypeError("min_shared_counts must be an integer or None")
+        if int(min_shared_counts) < 0:
+            raise ValueError("min_shared_counts must be >= 0 or None")
+        min_shared_counts = int(min_shared_counts)
+    exclude_mt_ribo = _bool_option(exclude_mt_ribo, "exclude_mt_ribo")
     requested_max_genes = _optional_positive_int(max_genes, "max_genes")
     n_neighbors = _positive_int(n_neighbors, "n_neighbors")
     velocity_n_neighbors = _positive_int(
@@ -1050,21 +1095,67 @@ def burst_velo(
         if verbose:
             print(f"[burst_velo] n_cells={n_cells} > n_obs={full_n_cells}; "
                   "cells are sampled with replacement")
-    library_size = _full_library_size(
-        spliced, unspliced_mat, library_size, full_n_cells)
-    target_sum = float(np.median(library_size))
-    if not np.isfinite(target_sum) or target_sum <= 0:
+    if library_size is not None:
+        library_size = _validate_library_size(library_size, full_n_cells)
+    # Full-input totals are used only to normalise counts for HVG selection.
+    full_totals = _cell_totals(spliced, unspliced_mat)
+    if not np.isfinite(full_totals).all():
+        raise ValueError("computed full-input totals contain non-finite values")
+    zero = np.flatnonzero(full_totals <= 0)
+    if zero.size:
         raise ValueError(
-            "median(full-input library_size) must be finite and positive")
+            "all-zero cells found (spliced + unspliced total is 0); "
+            f"first offending cells: {zero[:5].tolist()}")
+    hvg_select_target = float(np.median(full_totals))
+    if not np.isfinite(hvg_select_target) or hvg_select_target <= 0:
+        raise ValueError(
+            "median(full-input total counts) must be finite and positive")
+
+    mt_mask, ribo_mask = _mt_ribo_gene_mask(var_index)
+    excluded_mask = (mt_mask | ribo_mask) if exclude_mt_ribo else None
+    n_mt_genes = int(mt_mask.sum())
+    n_ribo_genes = int(ribo_mask.sum())
 
     if verbose:
         print(f"[burst_velo] input: {full_n_cells} cells x "
               f"{full_n_genes} genes; model: {model}; "
-              f"target_sum (full input): {target_sum:.6g}")
+              f"full-input median counts: {hvg_select_target:.6g}")
+        if exclude_mt_ribo:
+            print(f"[burst_velo] removing {n_mt_genes} MT and "
+                  f"{n_ribo_genes} ribosomal genes before HVG selection")
 
     hvg_idx, hvg_mask, n_available = _select_hvg(
-        spliced, unspliced_mat, requested_hvg, target_sum, verbose)
+        spliced, unspliced_mat, requested_hvg, hvg_select_target, verbose,
+        exclude_mask=excluded_mask)
     hvg_genes = [str(x) for x in var_index.take(hvg_idx)]
+
+    # Depth reference: the transcriptome the model actually sees is the
+    # selected HVG universe, so the default library size is the per-cell
+    # spliced+unspliced total over those genes.  This matches the
+    # total-median moments (T = sum of HVG counts) and the velocity null.
+    if library_size is None:
+        library_size = _cell_totals(
+            spliced[:, hvg_idx], unspliced_mat[:, hvg_idx])
+        if not np.isfinite(library_size).all():
+            raise ValueError(
+                "computed HVG library_size contains non-finite values")
+        zero = np.flatnonzero(library_size <= 0)
+        if zero.size:
+            raise ValueError(
+                "cells with zero spliced + unspliced counts in the selected "
+                "HVGs found; these cells carry counts only outside the HVG "
+                "universe. Increase n_hvg, or exclude them before calling "
+                "burst_velo; first offending cells: "
+                f"{zero[:5].tolist()}")
+    else:
+        library_size = np.asarray(library_size, dtype=np.float64)
+    target_sum = float(np.median(library_size))
+    if not np.isfinite(target_sum) or target_sum <= 0:
+        raise ValueError(
+            "median(library_size) must be finite and positive")
+    if verbose:
+        print(f"[burst_velo] library_size: median selected-HVG S+U total = "
+              f"{target_sum:.6g}")
 
     adata, n_pcs_eff = _build_working_adata(
         spliced, unspliced_mat, hvg_idx, obs_index, var_index,
@@ -1103,6 +1194,8 @@ def burst_velo(
                        "velocity_n_neighbors",
         "n_pcs": "the PCA space is fixed by n_pcs",
         "max_genes": "the velocity gene cap is fixed by max_genes",
+        "min_shared_counts": "the velocity shared-count filter is fixed by "
+                              "the wrapper argument",
     }
     for key, reason in managed_velocity.items():
         if key in velocity_options:
@@ -1114,6 +1207,7 @@ def burst_velo(
     velocity_options["max_genes"] = (
         int(adata.n_vars) if requested_max_genes is None
         else int(requested_max_genes))
+    velocity_options["min_shared_counts"] = min_shared_counts
     velocity_options.setdefault("field_smooth_w", 0.5)
     velocity_options.setdefault("verbose", bool(verbose))
     velocity_options["spliced_key"] = "spliced"
@@ -1168,6 +1262,11 @@ def burst_velo(
         "n_hvg_requested": requested_hvg,
         "n_hvg_selected": int(hvg_idx.size),
         "n_genes_expressed": int(n_available),
+        "min_shared_counts": (None if min_shared_counts is None
+                              else int(min_shared_counts)),
+        "exclude_mt_ribo": bool(exclude_mt_ribo),
+        "n_mt_genes_removed": int(n_mt_genes) if exclude_mt_ribo else 0,
+        "n_ribo_genes_removed": int(n_ribo_genes) if exclude_mt_ribo else 0,
         "max_genes": requested_max_genes,
         "max_genes_effective": int(velocity_options["max_genes"]),
         "max_epochs": int(train_options["max_epochs"]),

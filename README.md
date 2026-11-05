@@ -39,10 +39,14 @@ adata_velo, model = burstkin.burst_velo(
     spliced, unspliced, var_names=genes, obs_names=cells, return_model=True)
 ```
 
-Defaults: `n_hvg=3000`, `n_pcs=50`, `model="NB2D"`, `max_genes=700`,
-`velocity_n_neighbors=30`. Library size is computed from the full input
-before HVG subsetting, and the returned object maps back to the full gene
-space via `uns['burst_velo_hvg_mask']` and
+Defaults: `n_hvg=3000`, `n_pcs=50`, `min_shared_counts=20`,
+`exclude_mt_ribo=True`, `model="NB2D"`, `max_genes=700`, `n_neighbors=100`,
+`velocity_n_neighbors=30`. MT/ribo genes are removed before HVG selection;
+`min_shared_counts` is applied later, in the `compute_burst_velocity` gene
+gate, not during HVG selection. Library size is computed from the selected
+HVG counts (the same depth reference used by training, the total-median
+moments and the velocity null), and the returned object maps back to the
+full gene space via `uns['burst_velo_hvg_mask']` and
 `uns['burst_velo_full_var_names']`.
 
 ## Model

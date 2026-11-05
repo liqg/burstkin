@@ -11,6 +11,7 @@ import scipy.sparse as sp
 from anndata import AnnData
 
 import burstkin
+from burstkin.burst_velo import _mt_ribo_gene_mask, _select_hvg
 from burstkin.models import sckModel
 
 N_CELLS = 120
@@ -113,6 +114,8 @@ def test_default_signature_and_no_paga():
     params = inspect.signature(burstkin.burst_velo).parameters
     assert params["n_pcs"].default == 50
     assert params["n_hvg"].default == 3000
+    assert params["min_shared_counts"].default == 20
+    assert params["exclude_mt_ribo"].default is True
     assert params["model"].default == "NB2D"
     assert params["n_neighbors"].default == 100
     assert params["velocity_n_neighbors"].default == 30
@@ -123,6 +126,37 @@ def test_default_signature_and_no_paga():
     assert params["leiden_resolution"].default == 1.0
     # PAGA is caller-side only: there must be no wrapper switch for it.
     assert "compute_paga" not in params
+
+
+def test_general_pipeline_defaults_match_wrapper():
+    """The standard pipeline uses 100-NN features and 3,000 HVGs."""
+    pre = inspect.signature(burstkin.preprocess_data).parameters
+    assert pre["n_neighbors"].default == 100
+    assert pre["n_top_genes"].default == 3000
+    vel = inspect.signature(burstkin.compute_burst_velocity).parameters
+    assert vel["n_top_genes"].default == 3000
+
+
+def test_mt_ribo_gene_mask():
+    names = ["mt-nd1", "MT-CO1", "mt_co2", "rpl5a", "RPS6", "mrpl2",
+             "rps6kb1a", "rpsa", "GeneA"]
+    mt, ribo = _mt_ribo_gene_mask(names)
+    assert mt.tolist() == [True, True, True, False, False, False, False,
+                           False, False]
+    assert ribo.tolist() == [False, False, False, True, True, True, False,
+                             False, False]
+
+
+def test_exclude_mask_applies_before_hvg_selection():
+    """An excluded MT/ribo gene cannot re-enter through HVG selection."""
+    S = sp.csr_matrix(np.full((12, 3), 10.0, dtype=np.float32))
+    U = sp.csr_matrix(np.full((12, 3), 10.0, dtype=np.float32))
+    idx, mask, n_available = _select_hvg(
+        S, U, n_hvg=None, target_sum=100.0, verbose=False,
+        exclude_mask=np.array([False, True, False]))
+    assert n_available == 2
+    assert set(idx.tolist()) == {0, 2}
+    assert not mask[1]
 
 
 def test_anndata_input_nb2d_outputs(counts):
@@ -168,6 +202,7 @@ def test_anndata_input_nb2d_outputs(counts):
                 "velocity_std", "velocity_hvg", "velocity_predicted",
                 "velocity_candidate", "velocity_degenerate",
                 "velocity_detected_spliced", "velocity_detected_unspliced",
+                "velocity_shared_counts", "velocity_shared_pass",
                 "velocity_ratio_g"):
         assert key in out.var
 
@@ -181,9 +216,12 @@ def test_anndata_input_nb2d_outputs(counts):
     assert int(out.uns["burst_velo_hvg_mask"].sum()) == 30
     assert out.uns["burst_velo_full_var_names"].shape == (N_GENES,)
 
+    # Library size is the selected-HVG total, not the full-input total.
+    hvg_lib = np.asarray(out.layers["counts"].sum(axis=1)).ravel()
     full_lib = _full_library(spliced, unspliced)
-    assert np.allclose(out.obs["library_size"].values, full_lib)
-    assert np.isclose(out.uns["burstkin_target_sum"], np.median(full_lib))
+    assert np.allclose(out.obs["library_size"].values, hvg_lib)
+    assert not np.allclose(hvg_lib, full_lib)
+    assert np.isclose(out.uns["burstkin_target_sum"], np.median(hvg_lib))
 
     meta = out.uns["burst_velo"]
     assert meta["model"] == "NB2D"
@@ -203,7 +241,7 @@ def test_anndata_input_nb2d_outputs(counts):
     assert meta["input_shape"] == [N_CELLS, N_GENES]
     assert len(meta["hvg_names"]) == 30
     assert meta["elapsed_seconds"] >= 0
-    assert np.isclose(meta["target_sum"], np.median(full_lib))
+    assert np.isclose(meta["target_sum"], np.median(hvg_lib))
 
     # The velocity graph is always produced, even without UMAP/Leiden.
     assert out.uns["velocity_graph"].shape == (N_CELLS, N_CELLS)
@@ -407,7 +445,7 @@ def test_bp3r_dense_matrix_input(counts):
     assert set(str(g) for g in out.var_names).issubset(set(genes))
 
 
-def test_full_library_size_survives_hvg_subsetting():
+def test_library_size_uses_selected_hvgs():
     spliced, unspliced = _make_counts(proportional_spike=True)
     full_lib = _full_library(spliced, unspliced)
     full_median = float(np.median(full_lib))
@@ -416,20 +454,34 @@ def test_full_library_size_survives_hvg_subsetting():
         sp.csr_matrix(spliced), sp.csr_matrix(unspliced),
         **dict(FAST, n_hvg=20, max_genes=None))
 
-    assert np.allclose(out.obs["library_size"].values, full_lib)
-    assert np.isclose(out.uns["burstkin_target_sum"], full_median)
-    assert np.isclose(out.uns["burst_velo"]["target_sum"], full_median)
+    hvg_lib = np.asarray(out.layers["counts"].sum(axis=1)).ravel()
+    hvg_median = float(np.median(hvg_lib))
+    assert np.allclose(out.obs["library_size"].values, hvg_lib)
+    assert np.isclose(out.uns["burstkin_target_sum"], hvg_median)
+    assert np.isclose(out.uns["burst_velo"]["target_sum"], hvg_median)
 
-    # The HVG-only library size is much smaller: the spike gene carries 4/5
-    # of every cell's counts but is not selected as an HVG.
-    hvg_only = np.asarray(out.layers["counts"].sum(axis=1)).ravel()
-    hvg_only_median = float(np.median(hvg_only))
-    assert hvg_only_median < full_median
-    assert not np.isclose(hvg_only_median, full_median)
+    # Non-HVG counts do not enter the depth factor: the spike gene carries
+    # 4/5 of every cell's counts but is not selected as an HVG.
+    assert hvg_median < full_median
+    assert not np.isclose(hvg_median, full_median)
     assert "gene_79" not in out.var_names
 
     assert out.uns["burst_velo"]["max_genes"] is None
     assert out.uns["burst_velo"]["max_genes_effective"] == out.n_vars
+
+
+def test_explicit_library_size_is_used_as_given(counts):
+    spliced, unspliced = counts
+    custom = _full_library(spliced, unspliced)
+
+    out = burstkin.burst_velo(
+        sp.csr_matrix(spliced), sp.csr_matrix(unspliced),
+        library_size=custom, **FAST)
+
+    assert np.allclose(out.obs["library_size"].values, custom)
+    assert np.isclose(out.uns["burstkin_target_sum"], np.median(custom))
+    assert np.isclose(out.uns["burst_velo"]["target_sum"],
+                      np.median(custom))
 
 
 def test_n_hvg_cap_and_max_genes_none(counts):
@@ -516,6 +568,12 @@ def test_input_validation_errors(counts):
     with pytest.raises(ValueError, match="leiden_resolution"):
         burstkin.burst_velo(spliced, unspliced,
                             **dict(FAST, leiden_resolution=0.0))
+    with pytest.raises(ValueError, match="min_shared_counts"):
+        burstkin.burst_velo(spliced, unspliced,
+                            **dict(FAST, min_shared_counts=-1))
+    with pytest.raises(TypeError, match="min_shared_counts"):
+        burstkin.burst_velo(spliced, unspliced,
+                            **dict(FAST, min_shared_counts=2.5))
     with pytest.raises(TypeError, match="compute_paga"):
         burstkin.burst_velo(spliced, unspliced,
                             **dict(FAST, compute_paga=True))

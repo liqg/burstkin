@@ -26,7 +26,6 @@ PERMISSIVE = dict(
     min_gamma=-np.inf,
     min_ratio_g=-np.inf,
     max_genes=10_000,
-    exclude_ribosomal=False,
     field_smooth_w=0.0,
     verbose=False,
     require_predictions=False,

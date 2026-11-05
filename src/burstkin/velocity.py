@@ -3,7 +3,7 @@
 
 Compute per-gene velocity from BP3 burst parameters (kon/koff/ksyn) and kNN-smoothed
 spliced/unspliced counts, then select velocity genes by scVelo-style HVG + R² + gamma
-gating (ribosomal genes excluded), and write per-cell velocity and a direction-coherence metric.
+gating, and write per-cell velocity and a direction-coherence metric.
 
 Covers only the steps needed for burst velocity itself (smoothing/formula/gene gating/coherence).
 Visualizations such as the scVelo stream/velocity graph are done in the notebook by calling scvelo.
@@ -53,14 +53,28 @@ def _check_required(adata, spliced_key, unspliced_key):
         print("  WARNING: no neighbors graph; will build one via PCA")
 
 
-def _exclude_ribo(adata):
-    """Ribosomal gene mask (RPS/RPL/MRPS/MRPL prefixes, case-insensitive)."""
-    gn = np.array([str(g).upper() for g in adata.var_names])
-    return np.array([
-        g.startswith("RPS") or g.startswith("RPL")
-        or g.startswith("MRPS") or g.startswith("MRPL")
-        for g in gn
-    ])
+def _shared_counts(spliced, unspliced):
+    """Per-gene counts summed over cells where S and U are both positive."""
+    if hasattr(spliced, "tocsr") and hasattr(unspliced, "tocsr"):
+        S = spliced.tocsr()
+        U = unspliced.tocsr()
+        both = (S > 0).multiply(U > 0)
+        return np.asarray((S + U).multiply(both).sum(axis=0)).ravel()
+    S = np.asarray(spliced)
+    U = np.asarray(unspliced)
+    both = (S > 0) & (U > 0)
+    return ((S + U) * both).sum(axis=0)
+
+
+def _shared_count_mask(shared_counts, min_shared_counts):
+    """Genes with enough counts in cells where S and U are both positive."""
+    shared_counts = np.asarray(shared_counts).ravel()
+    if min_shared_counts is None:
+        return np.ones(shared_counts.size, dtype=bool)
+    min_shared_counts = int(min_shared_counts)
+    if min_shared_counts < 0:
+        raise ValueError("min_shared_counts must be >= 0 or None")
+    return shared_counts >= min_shared_counts
 
 
 def _detected_from_raw(layer):
@@ -375,8 +389,9 @@ _smooth_velocity_field = smooth_velocity_field
 
 def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unspliced",
                            n_neighbors=30, n_pcs=30, min_ratio_g=0.0, min_r2=0.01,
-                           min_gamma=0.01, max_genes=700, exclude_ribosomal=True,
-                           n_top_genes=2000, hvg_min_shared_counts=20,
+                           min_gamma=0.01, max_genes=700,
+                           min_shared_counts=20,
+                           n_top_genes=3000, hvg_min_shared_counts=20,
                            field_smooth_w=0.5, verbose=True, hvg_mask=None,
                            require_predictions=True,
                            moment_norm="total_median"):
@@ -393,7 +408,7 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
     ne = rho·mu. The variance therefore has no 1/rho factor.
 
     Gene selection (scVelo-style key criteria + cap):
-        1) shared HVG (scVelo 2000 seurat) and, by default, the model universe
+        1) shared HVG (scVelo 3000 seurat) and, by default, the model universe
            (genes with finite, positive kon/koff/ksyn predictions)
         2) no ratio_g threshold by default (min_ratio_g=0.0; ratio_g remains in
            the velocity formula but is no longer used to exclude stable,
@@ -403,7 +418,7 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
            R² = NaN and are excluded
         4) direction gamma > min_gamma  (smoothed unspliced~spliced slope, per-cell normalized)
         5) value-based spliced/unspliced detection (explicit zeros are not detections)
-        6) exclude ribosomal genes (optional)
+        6) shared spliced+unspliced counts >= min_shared_counts
         7) keep at most max_genes (ranked by cross-cell std)
 
     Parameters
@@ -427,8 +442,10 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
         Prediction-R² and directionality thresholds.
     max_genes : int
         Maximum number of retained velocity genes.
-    exclude_ribosomal : bool
-        Whether to exclude ribosomal genes (RPS/RPL/MRPS/MRPL).
+    min_shared_counts : int or None, default=20
+        Minimum shared spliced+unspliced counts for a candidate velocity
+        gene.  Counts are summed only in cells where both layers are positive.
+        ``0`` or ``None`` disables this gate.
     n_top_genes, hvg_min_shared_counts : int
         scVelo shared-HVG parameters (ignored when `hvg_mask` is given).
     field_smooth_w : float
@@ -471,6 +488,8 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
         var['velocity_candidate'] (bool, hvg & predicted),
         var['velocity_degenerate'] (bool, R^2 undefined),
         var['velocity_detected_spliced'|'velocity_detected_unspliced'] (bool, value-based),
+        var['velocity_shared_counts'] (int, shared S+U support) and
+        var['velocity_shared_pass'] (bool, >= min_shared_counts),
         obs['velocity'] (per-cell mean velocity).
     """
     if moment_norm not in _MOMENT_NORM_MODES:
@@ -515,6 +534,11 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
     spl_raw = adata.layers["spliced"]
     det_u = _detected_from_raw(uns_raw)
     det_s = _detected_from_raw(spl_raw)
+    # Shared spliced+unspliced support: summed only in cells where both
+    # layers are positive, so a gene detected in many cells but never with
+    # both species does not pass the velocity gate.
+    shared_counts = _shared_counts(spl_raw, uns_raw)
+    shared_ok = _shared_count_mask(shared_counts, min_shared_counts)
 
     # 3) kNN smoothing.  The default per-layer branch is the existing scVelo
     #    moments path, unchanged.  The opt-in total-median branch applies one
@@ -594,8 +618,7 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
     gamma_g = (spl_n * uns_n).sum(axis=0) / ((spl_n * spl_n).sum(axis=0) + 1e-10)
     velo_key = ((r2_g > min_r2) & np.isfinite(r2_g)
                 & (gamma_g > min_gamma) & det_u & det_s)
-    excl = _exclude_ribo(adata) if exclude_ribosomal else np.zeros(adata.n_vars, bool)
-    mask_v = cand_mask & vg_mask & ~excl & velo_key
+    mask_v = cand_mask & vg_mask & velo_key & shared_ok
 
     # 6) cap ≤ max_genes (by cross-cell std; do not argsort globally or -1 entries get picked)
     gvs = np.nanstd(v_burst, axis=0)
@@ -624,6 +647,8 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
     adata.var["velocity_degenerate"] = degenerate  # r2 undefined (NaN)
     adata.var["velocity_detected_spliced"] = det_s    # value-based
     adata.var["velocity_detected_unspliced"] = det_u  # value-based
+    adata.var["velocity_shared_counts"] = shared_counts  # S+U where both > 0
+    adata.var["velocity_shared_pass"] = shared_ok        # >= min_shared_counts
     adata.var["velocity_ratio_g"] = ratio_g      # smoothed unspliced ratio (reused for diagnostics)
     if mask_v.sum() == 0:
         adata.obs["velocity"] = np.nan

@@ -231,7 +231,7 @@ def compute_neighbor_means(adata: AnnData, neighbor_indices: np.ndarray,
     return adata
 
 # -------------------- Data preprocessing --------------------
-def preprocess_data(adata, n_neighbors=200, n_pca=50, n_top_genes=2000,
+def preprocess_data(adata, n_neighbors=100, n_pca=50, n_top_genes=3000,
                     graph_n_neighbors=None):
     """burstkin standard data preprocessing pipeline.
 
@@ -250,13 +250,13 @@ def preprocess_data(adata, n_neighbors=200, n_pca=50, n_top_genes=2000,
     ----------
     adata : AnnData
         Raw counts matrix (not normalized).
-    n_neighbors : int, default=200
+    n_neighbors : int, default=100
         Number of nearest neighbours used by the 26 feature statistics.  This
         changes only the feature graph: the 15-neighbour clustering graph and
         the 20-neighbour ``neighbor_means`` layer are kept fixed.
     n_pca : int, default=50
         Number of PCA components.
-    n_top_genes : int, default=2000
+    n_top_genes : int, default=3000
         Number of highly variable genes to select.
     graph_n_neighbors : int, optional
         Number of neighbours searched when the PCA graph is built.  Defaults to
@@ -337,7 +337,7 @@ def reclust(
     matrix: Union[np.ndarray, spmatrix],
     obs_names: Optional[Sequence[str]] = None,
     var_names: Optional[Sequence[str]] = None,
-    n_top_genes: int = 2000,
+    n_top_genes: int = 3000,
     n_pca: int = 50,
 ) -> AnnData:
     """Run standard clustering analysis on a given expression matrix.
@@ -355,7 +355,7 @@ def reclust(
         Cell names.
     var_names : Sequence[str], optional
         Gene names.
-    n_top_genes : int, default=2000
+    n_top_genes : int, default=3000
         Number of highly variable genes.
     n_pca : int, default=50
         Number of PCA components.
