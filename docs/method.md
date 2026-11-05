@@ -67,8 +67,10 @@ The final feature set (V3) has 31 dimensions:
   log1p skewness, and signed log1p excess kurtosis.
 
 V1 (26 features) is retained for legacy checkpoints.  Features are computed
-from the raw count distribution across the cell's 200-neighbour graph; they
-are not the HVG matrix.
+from the raw count distribution across the cell's **exact 100-neighbour
+graph** (brute-force kNN on 50 PCs, self excluded); `neighbor_means` and the
+velocity/moments graph use the first 30 entries of the same exact neighbour
+list.  They are not the HVG matrix.
 
 ## Model family
 

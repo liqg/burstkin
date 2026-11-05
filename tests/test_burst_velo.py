@@ -130,12 +130,41 @@ def test_default_signature_and_no_paga():
 
 
 def test_general_pipeline_defaults_match_wrapper():
-    """The standard pipeline uses 100-NN features and 3,000 HVGs."""
+    """Exact 100-NN features, exact 30-NN velocity, and 3,000 HVGs."""
     pre = inspect.signature(burstkin.preprocess_data).parameters
     assert pre["n_neighbors"].default == 100
     assert pre["n_top_genes"].default == 3000
+    assert pre["velocity_n_neighbors"].default == 30
+    means = inspect.signature(burstkin.compute_neighbor_means).parameters
+    assert means["n_neighbor"].default == 30
     vel = inspect.signature(burstkin.compute_burst_velocity).parameters
     assert vel["n_top_genes"].default == 3000
+
+
+def test_exact_knn_matches_sklearn_and_excludes_self():
+    from sklearn.neighbors import NearestNeighbors
+    from burstkin.data import exact_knn
+
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(40, 6))
+    indices, distances = exact_knn(X, 7)
+    nn = NearestNeighbors(n_neighbors=8, algorithm="brute").fit(X)
+    ref_dist, ref_idx = nn.kneighbors(X)
+    for i in range(X.shape[0]):
+        assert i not in indices[i]
+        assert np.array_equal(indices[i], ref_idx[i, 1:8])
+        assert np.allclose(distances[i], ref_dist[i, 1:8])
+
+
+def test_exact_binary_connectivities_are_symmetric_with_self():
+    from burstkin.data import binary_connectivities_from_knn
+
+    indices = np.array([[1, 2], [0, 2], [0, 1]], dtype=np.int64)
+    conn = binary_connectivities_from_knn(indices, n_obs=3)
+    assert np.allclose(conn.diagonal(), 1.0)
+    assert (conn != conn.T).nnz == 0
+    assert conn[0, 1] == 1.0 and conn[1, 0] == 1.0
+    assert conn[0, 2] == 1.0 and conn[1, 2] == 1.0
 
 
 def test_mt_ribo_gene_mask():
@@ -213,6 +242,14 @@ def test_anndata_input_nb2d_outputs(counts):
         assert key in out.uns
     assert "X_pca" in out.obsm
     assert out.uns["feature_n_neighbors"] == 10
+    assert out.uns["feature_graph_n_neighbors"] == 10
+    assert out.uns["neighbor_means_neighbors"] == 10
+    assert out.uns["graph_method"] == "exact_brute"
+    assert out.uns["burstkin_neighbor_indices"].shape == (N_CELLS, 10)
+    assert out.uns["burstkin_neighbor_distances"].shape == (N_CELLS, 10)
+    conn = out.obsp["burstkin_connectivities"]
+    assert np.allclose(conn.diagonal(), 1.0)
+    assert (conn != conn.T).nnz == 0
     assert out.uns["burst_velo_hvg_mask"].shape == (N_GENES,)
     assert int(out.uns["burst_velo_hvg_mask"].sum()) == 30
     assert out.uns["burst_velo_full_var_names"].shape == (N_GENES,)

@@ -10,14 +10,19 @@ adata = burstkin.read_cellranger_h5("filtered_feature_bc_matrix.h5")
 
 adata = burstkin.preprocess_data(
     adata,
-    n_neighbors=200,   # neighbourhood used by the features
+    n_neighbors=100,          # exact kNN used by the features
     n_pca=50,
-    n_top_genes=2000,
+    n_top_genes=3000,
+    velocity_n_neighbors=30,  # exact kNN for moments/velocity/UMAP
 )
 ```
 
-`preprocess_data` stores the feature graph, PCA, UMAP and multi-resolution
-Leiden clusters in the AnnData object.
+`preprocess_data` builds an **exact** 100-NN feature graph (brute force on
+`X_pca`, self excluded), an exact 30-NN graph for neighbour means, moments,
+velocity, UMAP/Leiden and PAGA, and stores PCA, UMAP and multi-resolution
+Leiden clusters in the AnnData object.  The fuzzy connectivities used by
+scanpy/scVelo are derived from the exact 30-NN edges, not from an approximate
+neighbour search.
 
 ## 2. Train
 

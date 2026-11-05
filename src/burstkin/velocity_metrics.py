@@ -64,15 +64,18 @@ def _pad_neighbor_array(idx):
 def _neighbor_indices(adata, k=None):
     """Return per-cell neighbour index arrays.
 
-    Preference order: ``uns['neighbors']['indices']`` (scanpy/scVelo),
-    then the ``obsp['distances']`` rows ordered by increasing distance, then
+    Preference order: ``uns['burstkin_neighbor_indices']`` (exact 30-NN),
+    then ``uns['neighbors']['indices']`` (scanpy/scVelo), then the
+    ``obsp['distances']`` rows ordered by increasing distance, then
     ``obsp['connectivities']`` rows ordered by decreasing weight.  Invalid,
     self and duplicate entries are removed.  Padded values (for example -1 or
     0-padding from scVelo) are handled safely.
     """
     n_obs = adata.n_obs
     idx = None
-    if "neighbors" in adata.uns and "indices" in adata.uns["neighbors"]:
+    if "burstkin_neighbor_indices" in adata.uns:
+        idx = _pad_neighbor_array(adata.uns["burstkin_neighbor_indices"])
+    elif "neighbors" in adata.uns and "indices" in adata.uns["neighbors"]:
         idx = _pad_neighbor_array(adata.uns["neighbors"]["indices"])
     elif "distances" in adata.obsp:
         D = adata.obsp["distances"].tocsr()

@@ -42,7 +42,12 @@ adata_velo, model = burstkin.burst_velo(
 Defaults: `n_hvg=3000`, `n_pcs=50`, `min_shared_counts=20`,
 `exclude_mt_ribo=True`, `model="NB2D"`, `max_genes=700`,
 `libsize_correction=True`, `n_neighbors=100`, `velocity_n_neighbors=30`.
-After gene selection, each selected gene's velocity is regressed on
+Neighbour graphs are built with an **exact brute-force kNN** on the PCA space:
+an exact 100-NN graph feeds the 31-dimensional features, and the first 30
+entries of the same list feed `neighbor_means`, moments, velocity, UMAP/Leiden
+and PAGA.  Fuzzy connectivities for scanpy/scVelo are derived from the exact
+30-NN edges, so no approximate neighbour search enters the model or velocity
+graph. After gene selection, each selected gene's velocity is regressed on
 standardized log library size and replaced by its residual, so downstream
 directions are not dominated by sequencing depth
 (`var['velocity_lib_r2']` records the depth share; pass

@@ -15,9 +15,12 @@ instead of silently transposing the data.
 
 Defaults: ``n_pcs=50``, ``n_hvg=3000``, ``min_shared_counts=20``,
 ``exclude_mt_ribo=True``, ``model="NB2D"``, ``n_neighbors=100``,
-``velocity_n_neighbors=30``, ``max_epochs=600``,
-``max_genes=700``, ``compute_umap=True``, ``compute_clusters=True`` and
-``leiden_resolution=1.0``.
+``velocity_n_neighbors=30``, ``max_epochs=600``, ``max_genes=700``,
+``compute_umap=True``, ``compute_clusters=True`` and
+``leiden_resolution=1.0``.  Neighbour graphs are exact brute-force kNN on the
+PCA space: 100 neighbours feed the features, and the first 30 entries feed
+``neighbor_means``, moments, velocity, UMAP/Leiden and PAGA.  Fuzzy
+connectivities for scanpy/scVelo are derived from those exact 30 edges.
 
 Besides the HVG-restricted object, the returned AnnData contains UMAP, Leiden
 clusters, a scVelo-compatible velocity graph and a UMAP velocity embedding by
@@ -106,7 +109,8 @@ import scipy.sparse as sp
 from anndata import AnnData
 from anndata.utils import make_index_unique
 
-from .data import compute_neighbor_means, extract_knn_arrays
+from .data import (binary_connectivities_from_knn, compute_neighbor_means,
+                   exact_knn, fuzzy_connectivities_from_knn, knn_to_csr)
 from .predict import predict as _predict
 from .train import train as _train
 from .utils import set_global_seed
@@ -454,48 +458,64 @@ def _build_working_adata(spliced, unspliced, hvg_idx, obs_index, var_index,
 
 def _build_graphs(adata, n_neighbors, velocity_n_neighbors, random_state,
                   verbose):
-    """Build the feature KNN graph and the velocity/moments KNN graph."""
+    """Build exact feature (100-NN) and velocity (30-NN) neighbour graphs."""
     n_cells = adata.n_obs
-    # The feature graph is searched at >= 200 neighbours (as in
-    # preprocess_data) so neighbor_means is independent of n_neighbors.
-    k_graph = min(max(int(n_neighbors), 200), n_cells - 1)
-    n_neighbors_eff = min(int(n_neighbors), k_graph)
-    sc.pp.neighbors(
-        adata, use_rep="X_pca",
-        n_neighbors=min(k_graph + 1, n_cells),
-        metric="euclidean", random_state=random_state)
-    indices, distances, indices_col = extract_knn_arrays(
-        adata, n_neighbors_eff)
+    n_neighbors = int(n_neighbors)
+    velocity_n_neighbors = int(velocity_n_neighbors)
+    k_exact = min(max(n_neighbors, velocity_n_neighbors), n_cells - 1)
+    if k_exact < 2:
+        raise ValueError(
+            "not enough cells for neighbour graphs (need at least 3)")
+    indices_full, distances_full = exact_knn(adata.obsm["X_pca"], k_exact)
 
-    # Separate, smaller graph for scVelo moments / burst velocity.  scanpy
-    # records matching params in uns['neighbors'], which scVelo reuses.
-    sc.pp.neighbors(
-        adata, use_rep="X_pca", n_neighbors=int(velocity_n_neighbors),
-        metric="euclidean", random_state=random_state)
-    stored = (adata.uns.get("neighbors", {})
-              .get("params", {}).get("n_neighbors"))
-    if stored is not None and int(stored) != int(velocity_n_neighbors):
-        raise RuntimeError(
-            "scanpy adjusted the velocity graph size from "
-            f"{velocity_n_neighbors} to {stored}; choose "
-            "velocity_n_neighbors <= n_cells - 1")
+    n_neighbors_eff = min(n_neighbors, k_exact)
+    n_velocity = min(velocity_n_neighbors, k_exact)
+    indices = indices_full[:, :n_neighbors_eff]
+    distances = distances_full[:, :n_neighbors_eff]
+    idx_vel = indices_full[:, :n_velocity]
+    dist_vel = distances_full[:, :n_velocity]
 
-    width = indices_col.shape[1]
-    if width < 2:
+    # Exact 30-NN topology for UMAP/Leiden/PAGA/scVelo.  Fuzzy weights are
+    # derived from the exact distances, so the neighbour search stays exact.
+    adata.obsp["connectivities"] = fuzzy_connectivities_from_knn(
+        idx_vel, dist_vel, n_cells)
+    adata.obsp["distances"] = knn_to_csr(idx_vel, dist_vel, n_cells)
+    adata.obsp["burstkin_connectivities"] = binary_connectivities_from_knn(
+        idx_vel, n_cells)
+    n_pcs = int(adata.obsm["X_pca"].shape[1])
+    adata.uns["neighbors"] = {
+        "connectivities_key": "connectivities",
+        "distances_key": "distances",
+        "indices": idx_vel,
+        "params": {
+            "n_neighbors": int(n_velocity),
+            "method": "umap",          # scanpy-compatible label
+            "metric": "euclidean",
+            "n_pcs": n_pcs,
+            "use_rep": "X_pca",
+            "graph_method": "exact_brute",
+        },
+    }
+    adata.uns["burstkin_neighbor_indices"] = idx_vel
+    adata.uns["burstkin_neighbor_distances"] = dist_vel
+    adata.uns["graph_method"] = "exact_brute"
+
+    n_nm = int(min(30, n_neighbors_eff))
+    if n_nm < 1:
         raise ValueError(
             "not enough non-self neighbours for neighbor_means; "
             "add cells or lower n_neighbors")
-    n_nm = min(20, width - 1)
-    compute_neighbor_means(adata, indices_col, n_neighbor=n_nm)
+    compute_neighbor_means(adata, indices, n_neighbor=n_nm)
 
     adata.uns["neighbor_indices"] = indices
     adata.uns["neighbor_distances"] = distances.astype(np.float32, copy=False)
     adata.uns["feature_n_neighbors"] = int(n_neighbors_eff)
-    adata.uns["feature_graph_n_neighbors"] = int(k_graph)
+    adata.uns["feature_graph_n_neighbors"] = int(k_exact)
+    adata.uns["neighbor_means_neighbors"] = n_nm
     if verbose:
-        print(f"[burst_velo] feature graph: {n_neighbors_eff} neighbours "
-              f"(searched {k_graph}); velocity graph: "
-              f"{velocity_n_neighbors} neighbours")
+        print(f"[burst_velo] exact feature graph: {n_neighbors_eff} "
+              f"neighbours; exact velocity graph: {n_velocity} neighbours; "
+              f"neighbor_means: {n_nm}")
     return n_neighbors_eff
 
 
@@ -966,10 +986,14 @@ def burst_velo(
         is unchanged.  See
         :func:`burstkin.velocity.compute_burst_velocity`.
     n_neighbors : int, default 100
-        Neighbours in the feature graph used for training features.
+        Neighbours in the **exact** feature graph used for training features.
     velocity_n_neighbors : int, default 30
-        Neighbours in the smaller graph used for scVelo moments, burst
-        velocity, UMAP and Leiden.  Stored in ``obsp``/``uns['neighbors']``.
+        Neighbours in the exact 30-NN graph used for ``neighbor_means``,
+        scVelo moments, burst velocity, UMAP and Leiden.  The first
+        ``velocity_n_neighbors`` entries of the same exact kNN list are
+        stored in ``uns['burstkin_neighbor_indices']`` and
+        ``obsp['burstkin_connectivities']``; scanpy/scVelo-compatible fuzzy
+        connectivities are derived from these exact edges.
     max_epochs : int, default 600
         Training budget passed to :func:`burstkin.train`.
     lr : float, default 3e-3

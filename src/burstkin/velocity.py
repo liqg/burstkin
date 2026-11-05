@@ -6,7 +6,7 @@ spliced/unspliced counts, then select velocity genes by scVelo-style HVG + R² +
 gating, and write per-cell velocity and a direction-coherence metric.
 
 Covers only the steps needed for burst velocity itself (smoothing/formula/gene gating/coherence).
-Visualizations such as the scVelo stream/velocity graph are done in the notebook by calling scvelo.
+Visualizations such as the scVelo stream/velocity graph are done downstream by calling scVelo.
 
 Depends on scvelo for moments smoothing and HVG (lazily imported; a hint is shown if absent).
 
@@ -15,8 +15,6 @@ Main functions:
     velocity_coherence      velocity direction-coherence metric (cosine)
     run_moments             scVelo kNN moments (public helper)
     smooth_velocity_field   kNN velocity-field smoothing (public helper)
-
-Reference: scripts/gastrulation_e75_velocity.ipynb (validated: 700 genes, coherence ~0.68)
 """
 import warnings
 from typing import List, Tuple
@@ -168,7 +166,7 @@ def _prediction_mask(adata, keys=("kon", "koff", "ksyn")):
 
 
 def _build_shared_hvg(adata, n_top_genes, hvg_min_shared_counts):
-    """Reproduce the notebook's scVelo shared-HVG pipeline.
+    """Reproduce the legacy scVelo shared-HVG pipeline.
 
     Run on a temporary AnnData of total=spliced+unspliced:
     filter_genes -> normalize_per_cell -> log1p -> highly_variable_genes(seurat).
@@ -251,18 +249,59 @@ _run_moments = run_moments
 _MOMENT_NORM_MODES = ("per_layer", "total_median")
 
 
+def _exact_moment_operator(indices, n_neighbors=None, n_obs=None):
+    """Directed exact-kNN operator with self, row-normalised.
+
+    This matches the reference ``binary_self_loops`` operator: the exact kNN
+    edges are binarised, self is forced on, and each row is normalised to sum
+    to one.
+    """
+    indices = np.asarray(indices, dtype=np.int64)
+    if indices.ndim != 2:
+        raise ValueError("exact neighbour indices must be 2-D")
+    if n_neighbors is not None:
+        indices = indices[:, :int(n_neighbors)]
+    if np.any(indices < 0):
+        raise ValueError("exact neighbour indices contain negative entries")
+    n_obs = indices.shape[0] if n_obs is None else int(n_obs)
+    rows = np.repeat(np.arange(indices.shape[0]), indices.shape[1])
+    A = csr_matrix(
+        (np.ones(rows.size, dtype=np.float32), (rows, indices.ravel())),
+        shape=(n_obs, n_obs))
+    A.sum_duplicates()
+    A.data[:] = 1.0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        A.setdiag(1.0)
+    deg = np.asarray(A.sum(1)).ravel()
+    deg[deg == 0] = 1.0
+    return (diags(1.0 / deg) @ A).astype(np.float32)
+
+
 def _moment_operator(adata, n_neighbors, n_pcs):
     """Return scVelo's moments kNN operator for the current graph.
+
+    When ``uns['burstkin_neighbor_indices']`` is present (the exact 30-NN
+    graph written by ``preprocess_data``/``burst_velo``), the operator is the
+    directed exact-kNN + self row-normalised operator, matching the reference
+    ``binary_self_loops``.  Otherwise it falls back to scVelo's operator on
+    ``obsp['connectivities']``: binarise, force self, row-normalise.
 
     ``scv.pp.moments`` does not use the fuzzy connectivities directly: it
     binarises the graph, forces a self connection (diagonal = 1) and
     row-normalises, so each cell's smoothed value is the mean over itself plus
-    its neighbours.  When the graph stores more neighbours than requested,
-    scVelo keeps the top ``n_neighbors`` entries per row by connectivity
-    value.  This helper reproduces that operator exactly without running
+    its neighbours.  This helper reproduces that operator without running
     ``scv.pp.moments``, which would renormalise pre-scaled spliced/unspliced
     layers per layer.
     """
+    if "burstkin_neighbor_indices" in adata.uns:
+        idx = np.asarray(adata.uns["burstkin_neighbor_indices"])
+        if idx.ndim != 2 or idx.shape[0] != adata.n_obs:
+            raise ValueError(
+                "uns['burstkin_neighbor_indices'] must have shape "
+                f"({adata.n_obs}, k); got {idx.shape}")
+        return _exact_moment_operator(
+            idx, n_neighbors=n_neighbors, n_obs=adata.n_obs)
     if "connectivities" not in adata.obsp:
         sc.tl.pca(adata, n_comps=n_pcs)
         sc.pp.neighbors(adata, n_neighbors=n_neighbors, n_pcs=n_pcs)
@@ -372,10 +411,21 @@ def _total_median_moments(adata, universe_mask, n_neighbors, n_pcs):
     return Ms, Mu, ratio
 
 
+def _velocity_connectivities(adata):
+    """Return the velocity graph: exact binary 30-NN if available, else scanpy."""
+    if "burstkin_connectivities" in adata.obsp:
+        return adata.obsp["burstkin_connectivities"]
+    if "connectivities" in adata.obsp:
+        return adata.obsp["connectivities"]
+    raise ValueError(
+        "burstkin.velocity: missing obsp['burstkin_connectivities'] or "
+        "obsp['connectivities']")
+
+
 def _coherence_from(vb, adata):
     """Direction coherence: mean cosine between z-scored per-cell velocity and its kNN-mean direction."""
     vb = np.nan_to_num(vb).astype(np.float64)
-    conn = adata.obsp["connectivities"]
+    conn = _velocity_connectivities(adata)
     d = np.asarray(conn.sum(1)).ravel()
     d[d == 0] = 1.0
     W = conn.multiply(1.0 / d)
@@ -390,16 +440,19 @@ def smooth_velocity_field(v, adata, w=0.5):
     """Smooth a per-cell velocity field over the kNN graph.
 
     V2 velocity-field smoothing: ``v_s = w * v + (1 - w) * kNN neighborhood mean``
-    (gene space, connectivities-weighted). This is the main remedy for swirls:
-    it removes sub-neighborhood-scale per-gene residual sign flips (the direct
-    source of swirls) without moving the macro direction.
+    (gene space).  Uses the exact binary 30-NN ``obsp['burstkin_connectivities']``
+    when present, otherwise ``obsp['connectivities']``.  This is the main
+    remedy for swirls: it removes sub-neighborhood-scale per-gene residual
+    sign flips (the direct source of swirls) without moving the macro
+    direction.
 
     Parameters
     ----------
     v : ndarray, shape (n_obs, n_vars)
         Dense per-cell velocity field.
     adata : AnnData
-        Must contain ``obsp['connectivities']``.
+        Must contain ``obsp['burstkin_connectivities']`` (exact 30-NN binary)
+        or ``obsp['connectivities']``.
     w : float, default=0.5
         Weight of the cell's own velocity; ``1 - w`` is the kNN mean.
 
@@ -408,7 +461,7 @@ def smooth_velocity_field(v, adata, w=0.5):
     ndarray, shape (n_obs, n_vars), dtype float32
         Smoothed velocity field.
     """
-    conn = adata.obsp["connectivities"].tocsr()
+    conn = _velocity_connectivities(adata).tocsr()
     deg = np.asarray(conn.sum(1)).ravel()
     deg[deg == 0] = 1.0
     nbr_mean = conn @ v / deg[:, None]
@@ -448,9 +501,13 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
         2) no ratio_g threshold by default (min_ratio_g=0.0; ratio_g remains in
            the velocity formula but is no longer used to exclude stable,
            high-expression genes such as globins)
-        3) prediction R² > min_r2  (unspliced variance explained by the BP3 expectation);
-           degenerate genes (zero unspliced, constant smoothed profile) have
-           R² = NaN and are excluded
+        3) prediction R² > min_r2: absolute-scale check that ne
+           (raw-count scale, ksyn·pon·(lib/ts)·ratio_g) predicts the
+           median-normalised smoothed unspliced better than the gene mean.
+           R² < 0 means the model cannot predict even the mean (systematic
+           depth mismatch, model misspecification, ...); such genes cannot
+           be used for velocity.  Degenerate genes (zero unspliced, constant
+           smoothed profile) have R² = NaN and are excluded.
         4) direction gamma > min_gamma  (smoothed unspliced~spliced slope, per-cell normalized)
         5) value-based spliced/unspliced detection (explicit zeros are not detections)
         6) shared spliced+unspliced counts >= min_shared_counts
@@ -473,12 +530,19 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
     spliced_key, unspliced_key : str
         Layer names holding raw spliced/unspliced.
     n_neighbors, n_pcs : int
-        Used only when building the neighbor graph; existing connectivities are reused (as in the notebook).
+        ``n_neighbors`` selects the exact kNN depth when
+        ``uns['burstkin_neighbor_indices']`` is present (the exact graph
+        written by ``preprocess_data``/``burst_velo``); otherwise it is used
+        only when a scanpy neighbour graph has to be built.  The moments and
+        velocity smoothing use ``obsp['burstkin_connectivities']`` when
+        present, falling back to ``obsp['connectivities']``.
     min_ratio_g : float, default=0.0
         Optional ratio_g floor. The default 0.0 disables the ratio filter;
         ratio_g is still used to compute the expected new-RNA fraction ne.
     min_r2, min_gamma : float
-        Prediction-R² and directionality thresholds.
+        Prediction-R² and directionality thresholds.  R² is the
+        absolute-scale prediction check described above: genes whose
+        absolute ne cannot beat the gene mean (R² <= 0) are excluded.
     max_genes : int
         Maximum number of retained velocity genes.
     min_shared_counts : int or None, default=20
@@ -645,6 +709,12 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
 
     # 5) scVelo-style key criteria
     vg_mask = ratio_g > min_ratio_g
+    # R^2 gate: an absolute-scale prediction check.  ne is on the raw-count
+    # scale (ksyn*pon*lib/ts*ratio_g) while uns_s is the median-normalised
+    # smoothed unspliced.  A gene passes only if the absolute ne predicts its
+    # unspliced level better than the gene's own mean.  R^2 < 0 means the
+    # model cannot predict even the mean (systematic depth mismatch, model
+    # misspecification, ...); such genes are not usable for velocity.
     ss_tot = ((uns_s - uns_s.mean(axis=0)) ** 2).sum(axis=0)
     ss_res = ((uns_s - ne) ** 2).sum(axis=0)
     # Degenerate genes: no unspliced counts at all, a constant smoothed
@@ -741,12 +811,15 @@ def velocity_coherence(adata, vkey="velocity"):
     """Direction coherence of the velocity field.
 
     Mean cosine similarity between the z-scored per-cell velocity vector and the direction of its
-    kNN neighborhood mean (connectivities-weighted). 0 = white noise, 1 = fully coherent (scVelo ~0.71).
+    kNN neighborhood mean.  Uses the exact binary 30-NN graph when present
+    (``obsp['burstkin_connectivities']``), otherwise ``obsp['connectivities']``.
+    0 = white noise, 1 = fully coherent (scVelo ~0.71).
 
     Parameters
     ----------
     adata : AnnData
-        Must contain layers[vkey], obsp['connectivities'], var['velocity_genes'].
+        Must contain layers[vkey], var['velocity_genes'] and
+        ``obsp['burstkin_connectivities']`` or ``obsp['connectivities']``.
     vkey : str
 
     Returns
@@ -755,8 +828,11 @@ def velocity_coherence(adata, vkey="velocity"):
     """
     if vkey not in adata.layers:
         raise ValueError(f"burstkin.velocity: missing layers['{vkey}']")
-    if "connectivities" not in adata.obsp:
-        raise ValueError("burstkin.velocity: missing obsp['connectivities']")
+    if "burstkin_connectivities" not in adata.obsp \
+            and "connectivities" not in adata.obsp:
+        raise ValueError(
+            "burstkin.velocity: missing obsp['burstkin_connectivities'] "
+            "or obsp['connectivities']")
     if "velocity_genes" in adata.var:
         mask = adata.var["velocity_genes"].values
     else:

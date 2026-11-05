@@ -379,7 +379,7 @@ def knn_retention(adata, layer, n_neighbors=30, n_top_genes=2000, n_pcs=50,
 
     Notes
     -----
-    This follows ``paper/scripts/fibsck_metrics.py``: scanpy builds the
+    This follows a standard scanpy embedding pipeline: scanpy builds the
     normalized graph, HVG selection is Seurat-flavoured, PCA uses arpack, and
     neighbours are computed on ``X_pca``.  Runtime is dominated by
     PCA/neighbors on the full cell set.
@@ -401,11 +401,11 @@ def knn_retention(adata, layer, n_neighbors=30, n_top_genes=2000, n_pcs=50,
 def _permute_columns(X, fraction, rng):
     """Reassign the non-zero values of a random gene fraction to random cells.
 
-    Mirrors ``permute_columns`` in ``paper/scripts/fibsck_metrics.py``: genes
-    are selected once, and each selected gene keeps its number of detected
-    cells and its multiset of non-zero values, but those values move to a
-    random set of cells.  Genes with fewer than two non-zero values are left
-    unchanged (a permutation cannot change them sensibly).
+    Standard column-permutation null: genes are selected once, and each
+    selected gene keeps its number of detected cells and its multiset of
+    non-zero values, but those values move to a random set of cells.  Genes
+    with fewer than two non-zero values are left unchanged (a permutation
+    cannot change them sensibly).
     """
     Y = X.tocsr().copy().tocsc()
     n_cells = Y.shape[0]

@@ -8,10 +8,11 @@ available from the top-level `burstkin` namespace unless noted.
 ```python
 burstkin.read_cellranger_h5(path)
 burstkin.read_cellranger_3files(path, prefix)
-burstkin.preprocess_data(adata, n_neighbors=200, n_pca=50, n_top_genes=2000)
+burstkin.preprocess_data(adata, n_neighbors=100, n_pca=50, n_top_genes=3000,
+                         velocity_n_neighbors=30)
 burstkin.subset_feature_neighbors(adata, n_neighbors)
 burstkin.extract_knn_arrays(adata, n_neighbors)
-burstkin.compute_neighbor_means(adata, neighbor_indices, n_neighbor=20)
+burstkin.compute_neighbor_means(adata, neighbor_indices, n_neighbor=30)
 burstkin.reclust(...)
 ```
 
