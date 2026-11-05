@@ -260,6 +260,58 @@ def test_total_median_ignores_non_hvg_counts():
                        rtol=1e-7, atol=1e-9)
 
 
+def _column_corr(x, y):
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    if x.std() == 0 or y.std() == 0:
+        return np.nan
+    return float(np.corrcoef(x, y)[0, 1])
+
+
+def test_libsize_correction_removes_depth_component():
+    """The correction is applied after selection and only to selected genes."""
+    mask = _hvg_mask()
+    a = _make_adata()
+    b = _make_adata()
+    _run(a, mask, libsize_correction=False)
+    _run(b, mask, libsize_correction=True)
+
+    # Gene selection, R^2 and the cap are computed before the correction.
+    assert np.array_equal(a.var["velocity_genes"].values,
+                          b.var["velocity_genes"].values)
+    for key in ("velocity_r2", "velocity_gamma", "velocity_std",
+                "velocity_shared_counts", "velocity_shared_pass"):
+        assert np.array_equal(a.var[key].values, b.var[key].values,
+                              equal_nan=True)
+
+    sel = np.asarray(b.var["velocity_genes"].values, dtype=bool)
+    assert sel.any()
+    lib = b.obs["library_size"].values.astype(np.float64)
+    loglib = np.log1p(lib)
+    libz = (loglib - loglib.mean()) / loglib.std()
+
+    v_uncorrected = np.asarray(a.layers["velocity"], dtype=np.float64)[:, sel]
+    v_corrected = np.asarray(b.layers["velocity"], dtype=np.float64)[:, sel]
+    assert not np.allclose(v_uncorrected, v_corrected)
+    corr_corrected = np.array(
+        [_column_corr(v_corrected[:, i], libz)
+         for i in range(v_corrected.shape[1])])
+    assert np.nanmax(np.abs(corr_corrected)) < 1e-6
+    corr_uncorrected = np.array(
+        [_column_corr(v_uncorrected[:, i], libz)
+         for i in range(v_uncorrected.shape[1])])
+    assert np.nanmax(np.abs(corr_uncorrected)) > 1e-3
+
+    # Non-selected genes stay zero, and the depth diagnostic is only defined
+    # for selected genes.
+    assert np.all(np.asarray(b.layers["velocity"])[:, ~sel] == 0)
+    lib_r2 = np.asarray(b.var["velocity_lib_r2"], dtype=np.float64)
+    assert np.isnan(lib_r2[~sel]).all()
+    assert np.all(lib_r2[sel] >= -1e-6)
+    assert np.all(lib_r2[sel] <= 1.0 + 1e-6)
+    assert np.isnan(np.asarray(a.var["velocity_lib_r2"], dtype=np.float64)).all()
+
+
 def test_invalid_moment_norm_raises():
     adata = _make_adata()
     with pytest.raises(ValueError, match="moment_norm"):

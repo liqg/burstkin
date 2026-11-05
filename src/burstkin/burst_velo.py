@@ -896,6 +896,7 @@ def burst_velo(
     exclude_mt_ribo=True,
     model="NB2D",
     max_genes=700,
+    libsize_correction=True,
     n_neighbors=100,
     velocity_n_neighbors=30,
     max_epochs=600,
@@ -958,6 +959,12 @@ def burst_velo(
         Maximum number of velocity genes retained by
         :func:`burstkin.velocity.compute_burst_velocity`.  ``None`` means no
         cap beyond the HVG universe.
+    libsize_correction : bool, default True
+        Remove the per-gene linear component of each selected gene's velocity
+        explained by standardized log library size before field smoothing.
+        Gene selection (R²/gamma/shared-count gate and the ``max_genes`` cap)
+        is unchanged.  See
+        :func:`burstkin.velocity.compute_burst_velocity`.
     n_neighbors : int, default 100
         Neighbours in the feature graph used for training features.
     velocity_n_neighbors : int, default 30
@@ -1014,8 +1021,11 @@ def burst_velo(
         ``obs['velocity']``, ``obsm['X_pca']``, ``obsm['X_umap']``,
         ``obsm['velocity_umap']``, ``obs['leiden']``/``obs['clusters']``,
         ``obsp['connectivities']``/``obsp['distances']``,
-        ``uns['velocity_graph']`` and ``velocity_*`` var fields.  Metadata
-        live in ``uns['burst_velo']``; the full-gene mapping is stored in
+        ``uns['velocity_graph']`` and ``velocity_*`` var fields.  Selected
+        velocity genes are corrected for log library size by default
+        (``libsize_correction=True``); ``var['velocity_lib_r2']`` records the
+        fraction of each gene's velocity variance explained by log library
+        size.  Metadata live in ``uns['burst_velo']``; the full-gene mapping is stored in
         ``uns['burst_velo_full_var_names']`` and
         ``uns['burst_velo_hvg_mask']``.
 
@@ -1045,6 +1055,8 @@ def burst_velo(
         min_shared_counts = int(min_shared_counts)
     exclude_mt_ribo = _bool_option(exclude_mt_ribo, "exclude_mt_ribo")
     requested_max_genes = _optional_positive_int(max_genes, "max_genes")
+    libsize_correction = _bool_option(
+        libsize_correction, "libsize_correction")
     n_neighbors = _positive_int(n_neighbors, "n_neighbors")
     velocity_n_neighbors = _positive_int(
         velocity_n_neighbors, "velocity_n_neighbors")
@@ -1196,6 +1208,8 @@ def burst_velo(
         "max_genes": "the velocity gene cap is fixed by max_genes",
         "min_shared_counts": "the velocity shared-count filter is fixed by "
                               "the wrapper argument",
+        "libsize_correction": "the velocity library-size correction is fixed "
+                              "by the wrapper argument",
     }
     for key, reason in managed_velocity.items():
         if key in velocity_options:
@@ -1208,6 +1222,7 @@ def burst_velo(
         int(adata.n_vars) if requested_max_genes is None
         else int(requested_max_genes))
     velocity_options["min_shared_counts"] = min_shared_counts
+    velocity_options["libsize_correction"] = libsize_correction
     velocity_options.setdefault("field_smooth_w", 0.5)
     velocity_options.setdefault("verbose", bool(verbose))
     velocity_options["spliced_key"] = "spliced"
@@ -1264,6 +1279,7 @@ def burst_velo(
         "n_genes_expressed": int(n_available),
         "min_shared_counts": (None if min_shared_counts is None
                               else int(min_shared_counts)),
+        "libsize_correction": bool(libsize_correction),
         "exclude_mt_ribo": bool(exclude_mt_ribo),
         "n_mt_genes_removed": int(n_mt_genes) if exclude_mt_ribo else 0,
         "n_ribo_genes_removed": int(n_ribo_genes) if exclude_mt_ribo else 0,

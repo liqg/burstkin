@@ -40,8 +40,13 @@ adata_velo, model = burstkin.burst_velo(
 ```
 
 Defaults: `n_hvg=3000`, `n_pcs=50`, `min_shared_counts=20`,
-`exclude_mt_ribo=True`, `model="NB2D"`, `max_genes=700`, `n_neighbors=100`,
-`velocity_n_neighbors=30`. MT/ribo genes are removed before HVG selection;
+`exclude_mt_ribo=True`, `model="NB2D"`, `max_genes=700`,
+`libsize_correction=True`, `n_neighbors=100`, `velocity_n_neighbors=30`.
+After gene selection, each selected gene's velocity is regressed on
+standardized log library size and replaced by its residual, so downstream
+directions are not dominated by sequencing depth
+(`var['velocity_lib_r2']` records the depth share; pass
+`libsize_correction=False` to disable). MT/ribo genes are removed before HVG selection;
 `min_shared_counts` is applied later, in the `compute_burst_velocity` gene
 gate, not during HVG selection. Library size is computed from the selected
 HVG counts (the same depth reference used by training, the total-median

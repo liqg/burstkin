@@ -77,6 +77,40 @@ def _shared_count_mask(shared_counts, min_shared_counts):
     return shared_counts >= min_shared_counts
 
 
+def _libsize_residualize(v, lib):
+    """Remove the per-gene linear component of velocity explained by log library size.
+
+    ``v`` is (n_cells, n_selected_genes).  Each gene is regressed on
+    ``[1, zscore(log1p(lib))]`` and replaced by its residual, so the residual
+    velocity is orthogonal to library size in that gene.  Gene selection is
+    performed before this step and is not affected.
+
+    Returns
+    -------
+    residual : ndarray, same shape as ``v``
+    r2 : ndarray (n_selected_genes,)
+        Fraction of each gene's velocity variance explained by log library
+        size (NaN when the library size has no variance).
+    """
+    v = np.asarray(v, dtype=np.float64)
+    loglib = np.log1p(np.asarray(lib, dtype=np.float64).ravel())
+    r2 = np.full(v.shape[1], np.nan)
+    if v.size == 0:
+        return v, r2
+    sd = float(loglib.std())
+    if not np.isfinite(sd) or sd <= 0:
+        return v, r2
+    libz = (loglib - loglib.mean()) / sd
+    X = np.column_stack([np.ones(v.shape[0]), libz])
+    beta = np.linalg.lstsq(X, v, rcond=None)[0]
+    residual = v - X @ beta
+    ss_tot = ((v - v.mean(axis=0)) ** 2).sum(axis=0)
+    ss_res = (residual ** 2).sum(axis=0)
+    ok = ss_tot > 0
+    r2[ok] = 1.0 - ss_res[ok] / (ss_tot[ok] + 1e-10)
+    return residual, r2
+
+
 def _detected_from_raw(layer):
     """Value-based detection mask from raw counts.
 
@@ -394,7 +428,8 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
                            n_top_genes=3000, hvg_min_shared_counts=20,
                            field_smooth_w=0.5, verbose=True, hvg_mask=None,
                            require_predictions=True,
-                           moment_norm="total_median"):
+                           moment_norm="total_median",
+                           libsize_correction=True):
     """Compute per-cell-gene burst velocity and select velocity genes.
 
     Standardized residuals of the kNN-smoothed unspliced against the BP3 expectation
@@ -420,6 +455,10 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
         5) value-based spliced/unspliced detection (explicit zeros are not detections)
         6) shared spliced+unspliced counts >= min_shared_counts
         7) keep at most max_genes (ranked by cross-cell std)
+
+    After selection, each retained gene's velocity is optionally regressed on
+    standardized log library size and replaced by its residual
+    (``libsize_correction``).  This step does not change the selected genes.
 
     Parameters
     ----------
@@ -477,6 +516,14 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
         the total-median moments in this mode.  ``'per_layer'`` is the opt-in
         legacy path: spliced and unspliced are independently library-size
         normalized by scVelo before kNN smoothing.
+    libsize_correction : bool, default=True
+        After gene selection, regress each retained gene's velocity on
+        standardized ``log1p(library_size)`` and replace it with the residual
+        before field smoothing.  The R²/gamma/shared-count gate and the
+        ``max_genes`` cap are computed first and are unchanged;
+        ``var['velocity_lib_r2']`` records the fraction of each selected
+        gene's velocity variance explained by log library size.  Set False to
+        keep the uncorrected velocity.
 
     Returns
     -------
@@ -490,12 +537,16 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
         var['velocity_detected_spliced'|'velocity_detected_unspliced'] (bool, value-based),
         var['velocity_shared_counts'] (int, shared S+U support) and
         var['velocity_shared_pass'] (bool, >= min_shared_counts),
+        var['velocity_lib_r2'] (float, velocity variance explained by log
+        library size; NaN outside the selected genes),
         obs['velocity'] (per-cell mean velocity).
     """
     if moment_norm not in _MOMENT_NORM_MODES:
         raise ValueError(
             "burstkin.velocity: moment_norm must be one of "
             f"{_MOMENT_NORM_MODES}, got {moment_norm!r}")
+    if not isinstance(libsize_correction, (bool, np.bool_)):
+        raise TypeError("libsize_correction must be a bool")
     _check_required(adata, spliced_key, unspliced_key)
     if spliced_key != "spliced":
         adata.layers["spliced"] = adata.layers[spliced_key]
@@ -634,6 +685,20 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
     vh = np.nan_to_num(v_burst[:, mask_v], nan=0.0)
     v_full = np.zeros((adata.n_obs, adata.n_vars), dtype=np.float32)
     v_full[:, mask_v] = vh
+    # Library-size correction is applied only to the selected genes and only
+    # after the gate and the max_genes cap, so it never changes the selection.
+    lib_r2 = np.full(adata.n_vars, np.nan, dtype=np.float64)
+    if libsize_correction and mask_v.any():
+        residual, lib_r2_sel = _libsize_residualize(v_full[:, mask_v], lib)
+        v_full[:, mask_v] = residual.astype(np.float32)
+        lib_r2[mask_v] = lib_r2_sel
+        if verbose:
+            finite = np.isfinite(lib_r2_sel)
+            share = (float(np.mean(lib_r2_sel[finite]))
+                     if finite.any() else float("nan"))
+            print(f"  library-size correction: {int(mask_v.sum())} genes; "
+                  f"mean velocity variance explained by log(lib) = "
+                  f"{share:.3f}")
     if field_smooth_w > 0:
         v_full = _smooth_velocity_field(v_full, adata, w=field_smooth_w)
     adata.layers["velocity"] = v_full
@@ -649,6 +714,7 @@ def compute_burst_velocity(adata, spliced_key="spliced", unspliced_key="unsplice
     adata.var["velocity_detected_unspliced"] = det_u  # value-based
     adata.var["velocity_shared_counts"] = shared_counts  # S+U where both > 0
     adata.var["velocity_shared_pass"] = shared_ok        # >= min_shared_counts
+    adata.var["velocity_lib_r2"] = lib_r2        # velocity variance explained by log lib
     adata.var["velocity_ratio_g"] = ratio_g      # smoothed unspliced ratio (reused for diagnostics)
     if mask_v.sum() == 0:
         adata.obs["velocity"] = np.nan

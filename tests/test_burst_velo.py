@@ -121,6 +121,7 @@ def test_default_signature_and_no_paga():
     assert params["velocity_n_neighbors"].default == 30
     assert params["max_epochs"].default == 600
     assert params["max_genes"].default == 700
+    assert params["libsize_correction"].default is True
     assert params["compute_umap"].default is True
     assert params["compute_clusters"].default is True
     assert params["leiden_resolution"].default == 1.0
@@ -203,7 +204,7 @@ def test_anndata_input_nb2d_outputs(counts):
                 "velocity_candidate", "velocity_degenerate",
                 "velocity_detected_spliced", "velocity_detected_unspliced",
                 "velocity_shared_counts", "velocity_shared_pass",
-                "velocity_ratio_g"):
+                "velocity_lib_r2", "velocity_ratio_g"):
         assert key in out.var
 
     # Metadata required by train/predict/velocity.
@@ -225,6 +226,7 @@ def test_anndata_input_nb2d_outputs(counts):
 
     meta = out.uns["burst_velo"]
     assert meta["model"] == "NB2D"
+    assert meta["libsize_correction"] is True
     assert meta["n_pcs"] == 5
     assert meta["n_hvg"] == 30
     assert meta["n_hvg_selected"] == 30
@@ -574,6 +576,9 @@ def test_input_validation_errors(counts):
     with pytest.raises(TypeError, match="min_shared_counts"):
         burstkin.burst_velo(spliced, unspliced,
                             **dict(FAST, min_shared_counts=2.5))
+    with pytest.raises(TypeError, match="libsize_correction"):
+        burstkin.burst_velo(spliced, unspliced,
+                            **dict(FAST, libsize_correction="yes"))
     with pytest.raises(TypeError, match="compute_paga"):
         burstkin.burst_velo(spliced, unspliced,
                             **dict(FAST, compute_paga=True))
