@@ -312,6 +312,22 @@ def test_libsize_correction_removes_depth_component():
     assert np.isnan(np.asarray(a.var["velocity_lib_r2"], dtype=np.float64)).all()
 
 
+def test_exact_moment_operator_is_symmetric_union():
+    """The exact moments graph must mirror kNN edges like scanpy connectivities."""
+    from burstkin.data import binary_connectivities_from_knn
+
+    n = N_CELLS
+    k = 5
+    idx = np.stack([(np.arange(n) + d) % n for d in range(1, k + 1)], axis=1)
+    W = V._exact_moment_operator(idx).toarray()
+    conn = binary_connectivities_from_knn(idx).toarray()
+
+    assert np.allclose(W, W.T)
+    assert np.allclose(W.sum(1), 1.0)
+    assert np.all(np.diag(W) > 0)
+    np.testing.assert_array_equal(W > 0, conn > 0)
+
+
 def test_invalid_moment_norm_raises():
     adata = _make_adata()
     with pytest.raises(ValueError, match="moment_norm"):

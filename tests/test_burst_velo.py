@@ -115,6 +115,7 @@ def test_default_signature_and_no_paga():
     assert params["n_pcs"].default == 50
     assert params["n_hvg"].default == 3000
     assert params["min_shared_counts"].default == 20
+    assert params["hvg_min_shared_counts"].default is None
     assert params["exclude_mt_ribo"].default is True
     assert params["model"].default == "NB2D"
     assert params["n_neighbors"].default == 100
@@ -187,6 +188,23 @@ def test_exclude_mask_applies_before_hvg_selection():
     assert n_available == 2
     assert set(idx.tolist()) == {0, 2}
     assert not mask[1]
+
+
+def test_shared_count_prefilter_applies_before_hvg_selection():
+    """Shared-count prefilter removes genes before the HVG universe is built."""
+    S = sp.csr_matrix(np.full((12, 4), 10.0, dtype=np.float32))
+    U = sp.csr_matrix(np.array(
+        [[10, 10, 10, 0]] * 12, dtype=np.float32))
+    idx_all, _, n_all = _select_hvg(
+        S, U, n_hvg=None, target_sum=100.0, verbose=False)
+    idx_shared, mask, n_shared = _select_hvg(
+        S, U, n_hvg=None, target_sum=100.0, verbose=False,
+        min_shared_counts=10)
+    assert n_all == 4
+    assert n_shared == 3
+    assert set(idx_all.tolist()) == {0, 1, 2, 3}
+    assert set(idx_shared.tolist()) == {0, 1, 2}
+    assert not mask[3]
 
 
 def test_anndata_input_nb2d_outputs(counts):

@@ -72,8 +72,17 @@ burstkin.gene_shuffle_curve(adata, layer="counts", fractions=(0.1, ..., 1.0),
 ## Velocity and lineage
 
 ```python
-burstkin.compute_burst_velocity(adata, spliced_key="spliced",
-                                unspliced_key="unspliced", ...)
+burstkin.run_velocity_pipeline(data, unspliced=None, model_name="NB2D", ...)
+burstkin.build_graph(adata, method="exact", n_top_genes=2000, n_pca=50,
+                     feature_n_neighbors=200, velocity_n_neighbors=30, ...)
+burstkin.burst_velocity(adata, model_family=None, graph_key="connectivities",
+                        moment_norm="per_layer", min_shared_counts=20,
+                        min_r2=0.01, min_gamma=0.01, max_genes=4000, ...)
+burstkin.velocity_graph(adata, graph_key="connectivities", two_hop=True, ...)
+burstkin.velocity_embedding(adata, basis="umap", ...)
+burstkin.cluster_transitions(adata, labels=None, cluster_key=None,
+                             graph_key="velocity_graph", edges=None, ...)
+
 burstkin.velocity_coherence(adata, vkey="velocity")
 burstkin.run_moments(adata, n_pcs=30, n_neighbors=30)
 burstkin.smooth_velocity_field(v, adata, w=0.5)
@@ -88,6 +97,10 @@ burstkin.interweave_matrix(connectivities, cluster_codes, n_clusters)
 burstkin.enrichment_matrix(transition_matrix, source_weights, cluster_names=None)
 burstkin.orient_edges(edges, transition_matrix, ratio=1.3, min_enrichment=1.0)
 ```
+
+Deprecated: `burstkin.compute_burst_velocity` and `burstkin.burst_velo`.
+New code should use `build_graph -> train -> predict -> burst_velocity`; see
+{doc}`velocity`.
 
 ## Moments, simulation and spatial analysis
 

@@ -1,6 +1,12 @@
 # -*- coding: utf-8 -*-
 """One-call, HVG-only burst-velocity pipeline.
 
+.. deprecated:: 0.2.0
+   This pipeline is deprecated and will be removed.  New code should use the
+   modular chain ``build_graph -> train -> predict -> burst_velocity``.
+   ``burst_velo`` remains only for reproducing legacy HVG-only results.
+
+
 :func:`burst_velo` goes from raw spliced/unspliced counts to per-cell burst
 velocity in a single call.  Unlike :func:`burstkin.preprocess_data`, it selects
 highly variable genes (HVGs) *before* normalization, PCA, neighbour-graph
@@ -14,7 +20,8 @@ passing annotation names that match the other axis raises an explicit error
 instead of silently transposing the data.
 
 Defaults: ``n_pcs=50``, ``n_hvg=3000``, ``min_shared_counts=20``,
-``exclude_mt_ribo=True``, ``model="NB2D"``, ``n_neighbors=100``,
+``hvg_min_shared_counts=None``, ``exclude_mt_ribo=True``,
+``model="NB2D"``, ``n_neighbors=100``,
 ``velocity_n_neighbors=30``, ``max_epochs=600``, ``max_genes=700``,
 ``compute_umap=True``, ``compute_clusters=True`` and
 ``leiden_resolution=1.0``.  Neighbour graphs are exact brute-force kNN on the
@@ -317,13 +324,16 @@ def _mt_ribo_gene_mask(var_index):
 
 
 def _select_hvg(spliced, unspliced, n_hvg, target_sum, verbose,
-                exclude_mask=None):
+                exclude_mask=None, min_shared_counts=None):
     """Select HVGs from log-normalized total counts (Seurat flavor).
 
     All-zero genes are filtered first.  If ``exclude_mask`` is given those
-    genes are removed before HVG selection.  If the requested ``n_hvg``
-    exceeds the number of expressed genes, all expressed genes are used and
-    a warning is issued.
+    genes are removed before HVG selection.  If ``min_shared_counts`` is
+    given, genes whose shared spliced+unspliced support is below the
+    threshold are removed before HVG selection (the shared-HVG convention
+    used by ``nm30``/scVelo); this is separate from the velocity gate's
+    ``min_shared_counts``.  If the requested ``n_hvg`` exceeds the number of
+    eligible genes, all eligible genes are used and a warning is issued.
     """
     gene_total = (np.asarray(spliced.sum(axis=0)).ravel().astype(np.float64)
                   + np.asarray(unspliced.sum(axis=0)).ravel()
@@ -339,6 +349,28 @@ def _select_hvg(spliced, unspliced, n_hvg, target_sum, verbose,
         expressed &= ~exclude_mask
     else:
         n_excluded = 0
+    if min_shared_counts is not None:
+        if sp.issparse(spliced):
+            # Sparse comparison returns a sparse bool matrix; use
+            # element-wise multiplication rather than ``&``, which is not
+            # defined for scipy sparse arrays.
+            shared_mask = spliced.copy()
+            shared_mask.data[:] = 1.0
+            shared_mask = shared_mask.multiply(unspliced > 0)
+            shared_counts = np.asarray(
+                (spliced + unspliced).multiply(shared_mask).sum(axis=0)
+            ).ravel().astype(np.float64)
+        else:
+            shared_mask = (spliced > 0) & (unspliced > 0)
+            shared_counts = np.asarray(
+                (spliced + unspliced) * shared_mask).sum(axis=0)
+        keep_shared = shared_counts >= int(min_shared_counts)
+        n_shared_removed = int((expressed & ~keep_shared).sum())
+        expressed &= keep_shared
+        if verbose:
+            print(f"[burst_velo] shared-count prefilter: "
+                  f"{int(expressed.sum())} genes with S+U >= "
+                  f"{int(min_shared_counts)}; removed {n_shared_removed}")
     n_available = int(expressed.sum())
     if n_available < 2:
         raise ValueError(
@@ -913,6 +945,7 @@ def burst_velo(
     n_pcs=50,
     n_hvg=3000,
     min_shared_counts=20,
+    hvg_min_shared_counts=None,
     exclude_mt_ribo=True,
     model="NB2D",
     max_genes=700,
@@ -969,6 +1002,14 @@ def burst_velo(
         :func:`burstkin.velocity.compute_burst_velocity` gate, not during
         HVG selection.  Shared counts are summed only in cells where both
         layers are positive.  ``0`` or ``None`` disables this filter.
+    hvg_min_shared_counts : int or None, default None
+        If set, also filter genes by shared spliced+unspliced support
+        *before* HVG selection.  This produces a shared-HVG universe (genes
+        with shared counts >= the threshold compete for the ``n_hvg``
+        slots) instead of selecting HVGs on total expression and applying
+        the shared-count filter only in the velocity gate.  The gate's
+        ``min_shared_counts`` still applies afterwards.  ``None`` keeps the
+        expression-only HVG selection used by earlier versions.
     exclude_mt_ribo : bool, default True
         Remove mitochondrial genes (``mt-``/``mt_`` prefix) and structural
         ribosomal genes (strict ``RPS/RPL/MRPS/MRPL`` + digit rule) from the
@@ -1066,6 +1107,11 @@ def burst_velo(
     option).  See the module docstring for PAGA-on-all-clusters,
     PAGA-on-a-cluster-subset and full-graph-context snippets.
     """
+    warnings.warn(
+        "burst_velo is deprecated and will be removed; use "
+        "burstkin.build_graph + burstkin.train + burstkin.predict + "
+        "burstkin.burst_velocity.",
+        DeprecationWarning, stacklevel=2)
     start = time.perf_counter()
     if not isinstance(spliced_key, str) or not isinstance(unspliced_key, str):
         raise TypeError("spliced_key and unspliced_key must be strings")
@@ -1077,6 +1123,14 @@ def burst_velo(
         if int(min_shared_counts) < 0:
             raise ValueError("min_shared_counts must be >= 0 or None")
         min_shared_counts = int(min_shared_counts)
+    if hvg_min_shared_counts is not None:
+        if not _is_int(hvg_min_shared_counts):
+            raise TypeError(
+                "hvg_min_shared_counts must be an integer or None")
+        if int(hvg_min_shared_counts) < 0:
+            raise ValueError(
+                "hvg_min_shared_counts must be >= 0 or None")
+        hvg_min_shared_counts = int(hvg_min_shared_counts)
     exclude_mt_ribo = _bool_option(exclude_mt_ribo, "exclude_mt_ribo")
     requested_max_genes = _optional_positive_int(max_genes, "max_genes")
     libsize_correction = _bool_option(
@@ -1162,7 +1216,8 @@ def burst_velo(
 
     hvg_idx, hvg_mask, n_available = _select_hvg(
         spliced, unspliced_mat, requested_hvg, hvg_select_target, verbose,
-        exclude_mask=excluded_mask)
+        exclude_mask=excluded_mask,
+        min_shared_counts=hvg_min_shared_counts)
     hvg_genes = [str(x) for x in var_index.take(hvg_idx)]
 
     # Depth reference: the transcriptome the model actually sees is the
@@ -1303,6 +1358,9 @@ def burst_velo(
         "n_genes_expressed": int(n_available),
         "min_shared_counts": (None if min_shared_counts is None
                               else int(min_shared_counts)),
+        "hvg_min_shared_counts": (
+            None if hvg_min_shared_counts is None
+            else int(hvg_min_shared_counts)),
         "libsize_correction": bool(libsize_correction),
         "exclude_mt_ribo": bool(exclude_mt_ribo),
         "n_mt_genes_removed": int(n_mt_genes) if exclude_mt_ribo else 0,

@@ -14,6 +14,7 @@ expression value and a synthesis-flux velocity follow.
 install
 quickstart
 method
+velocity
 api
 howto
 faq
