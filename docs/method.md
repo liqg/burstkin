@@ -1,64 +1,28 @@
 # Method
 
-## The BP3 model
+## NB2D: the current representation
 
-For a cell–gene pair, the promoter is either active or inactive.  The BP3
-model represents the active fraction as a Beta-distributed latent variable and
-the observed count as a Poisson draw:
-
-$$
-z \sim \mathrm{Beta}(k_{on}, k_{off}), \qquad
-X \mid z \sim \mathrm{Poisson}\left(z\,k_{syn}\,\frac{\mathrm{lib}}{\mathrm{target\_sum}}\right).
-$$
-
-The three rates are `kon`, `koff` and `ksyn`.  The derived quantities are
+For a cell–gene pair, BurstKin uses a two-parameter negative-binomial model.
+The model mean is
 
 $$
-F = \frac{k_{on}k_{off}}{k_{on}+k_{off}}, \qquad
-B = \frac{k_{syn}}{k_{off}}, \qquad
-p_{on} = \frac{k_{on}}{k_{on}+k_{off}}, \qquad
-\mu = F B = k_{syn}p_{on}.
+\mu = r\,b\,\frac{L}{T},
 $$
 
-`F` is the composite burst frequency; it equals `kon` only when `p_on` is
-small.  The package uses the composite form throughout.
-
-## Kinetic-axis parameterisation (BP3K)
-
-BP3K is the final model and the default for new training runs.  It keeps the
-BP3 likelihood and parameterises the predictor directly on
+where `r` is a dispersion parameter, `b` a scale parameter, `L` the cell's
+library size and `T` the median library size. The variance is
 
 $$
-\mathrm{logit}\,p_{on}, \quad \log k_{on}, \quad \log k_{syn},
+\mathrm{Var}(X) = \mu + \frac{\mu^2}{r}.
 $$
 
-with `k_off` derived as `k_on (1 - p_on) / p_on` and the physical rates
-returned as `kon`, `koff` and `ksyn`.  Regularisation acts on these kinetic
-axes.
-
-## Direct-axis comparator (BP3D)
-
-The BP3D comparator is the same BP3 likelihood parameterised on
-
-$$
-\log F, \quad \log B, \quad \mathrm{logit}\,p_{on},
-$$
-
-and reconstructs the physical rates analytically:
-
-$$
-k_{on} = \frac{F}{1-p_{on}}, \qquad
-k_{off} = \frac{F}{p_{on}}, \qquad
-k_{syn} = B k_{off}.
-$$
-
-This keeps the two interpretable axes separately represented during
-regularisation.  The predictor still returns `kon`, `koff`, `ksyn`; existing
-prediction layers and downstream code are unchanged.
+At the median library size, `mu = r * b`. The package reports this model mean
+as the denoised expression value on the normalized scale.
 
 ## Features
 
-The final feature set (V3) has 31 dimensions:
+For each cell–gene pair, the predictor receives 31 features of the gene's
+expression in the cell's exact 200-neighbour feature graph:
 
 - 26 base features: neighbourhood mean and standard deviation, 10 quantiles,
   distance-weighted mean/standard deviation/quantiles, the z-score of log1p
@@ -66,44 +30,112 @@ The final feature set (V3) has 31 dimensions:
 - five shape features: zero fraction, log1p Fano factor, log1p CV², signed
   log1p skewness, and signed log1p excess kurtosis.
 
-V1 (26 features) is retained for legacy checkpoints.  Features are computed
-from the raw count distribution across the cell's **exact 100-neighbour
-graph** (brute-force kNN on 50 PCs, self excluded); `neighbor_means` and the
-velocity/moments graph use the first 30 entries of the same exact neighbour
-list.  They are not the HVG matrix.
+Moments, the residual velocity and UMAP use an exact 30-neighbour velocity
+graph. The two graphs are built from the same PCA space; the velocity graph is
+not an HVG-only graph.
 
-## Model family
+## Effective burst-like coordinates
 
-| Name | Likelihood | Axes |
-| --- | --- | --- |
-| BP3K | Beta–Poisson | `logit p_on`, `log k_on`, `log k_syn` |
-| BP3D | Beta–Poisson | `log F`, `log B`, `logit p_on` |
-| BP3R | Beta–Poisson | `log μ_norm`, `log r = log(F/B)`, `logit p_on` |
-| NB2D | negative binomial | `log μ_norm`, `log r` |
-| NB2R | negative binomial | `log μ_norm`, `log q = log(r/b)` |
+NB2D is a local representation, not a molecular three-rate fit. The package
+derives effective burst-like coordinates as
 
-The three BP3 variants share the same likelihood and physical outputs; only
-the free parameterisation and regularisation axes differ.  The two NB2
-variants likewise share the same likelihood and `[log r, log b]` head.
-BP3K is the default for new training runs and the paper's formal kinetic
-parameterisation; BP3D, BP3R, NB2D and NB2R are comparators.
+$$
+k_{on}^{eff} = \sqrt{1+r}-1,\qquad
+k_{off}^{eff} = 1,\qquad
+p_{on} = \frac{k_{on}^{eff}}{k_{on}^{eff}+k_{off}^{eff}},
+$$
+
+$$
+F^{eff} = \frac{k_{on}^{eff}k_{off}^{eff}}
+{k_{on}^{eff}+k_{off}^{eff}},\qquad
+B^{eff} = \frac{k_{syn}^{eff}}{k_{off}^{eff}},\qquad
+k_{syn}^{eff} = \frac{r b}{p_{on}}.
+$$
+
+Their product is `r b`. These are effective, neighbourhood-smoothed
+coordinates; they are not molecular rate estimates.
+
+## Residual velocity
+
+For each selected gene, BurstKin computes neighbourhood-smoothed spliced
+(`Ms`) and unspliced (`Mu`) moments and
+
+$$
+\mathrm{ratio}_g = \frac{\sum Mu}{\sum Mu + \sum Ms}.
+$$
+
+The expected new RNA is
+
+$$
+ne = k_{syn}^{eff}\,p_{on}\,\frac{L}{T}\,\mathrm{ratio}_g,
+$$
+
+with variance
+
+$$
+\mathrm{Var}[new] = ne + \frac{ne^2\,k_{off}^{eff}}
+{k_{on}^{eff}(k_{on}^{eff}+k_{off}^{eff}+1)},
+$$
+
+and velocity
+
+$$
+v = \frac{Mu-ne}{\sqrt{\mathrm{Var}[new]+1}}.
+$$
+
+The field is smoothed once as `0.5 v + 0.5 kNN mean`. The velocity graph is a
+cosine graph over the smoothed field.
+
+## State transitions
+
+For a cluster pair `(a, b)`, let `M[a,b]` be the row-normalized transition mass
+and `f_b` the fraction of cells in `b`. The enrichment is
+
+$$
+E[a,b] = \frac{M[a,b]}{f_b}.
+$$
+
+The default package rule marks an edge directed when
+`max(E_ab, E_ba) / min(E_ab, E_ba) >= 1.3` and `max(E_ab, E_ba) >= 1.0`.
+Pass `min_enrichment=0.0` to use only the ratio rule. A directed edge is
+`correct` when it agrees with the requested orientation and `reverse`
+otherwise.
 
 ## Training
 
-The shared trunk is `31 → 32 (Softplus) → 32 (Softplus) → 32 (linear) → 3`.
-Training maximises the BP3 likelihood, evaluated with 64-point Gauss–Legendre
-integration.  The loss adds L2 and Jacobian smoothing on the direct axes;
-Adam uses a cosine-annealed learning rate and early stopping.  Mini-batches
-are stratified across genes and cells at different expression levels.  See
-{doc}`api` and the source docstrings for all options.
+The shared trunk is `31 -> 32 (Softplus) -> 32 (Softplus) -> 32 (linear) -> 3`.
+Training uses up to 600 steps, Adam with learning rate `3e-3`, 200 genes and
+200 cells per step, stratified gene sampling by expressing-cell fraction, and
+early stopping. The fit is amortized across cells and genes: the same network
+is applied to every cell–gene pair.
+
+Velocity fits use 2,000 HVGs for PCA, 50 PCs, a 200-neighbour feature graph and
+a 30-neighbour velocity graph. Denoising fits can use all filtered genes and a
+different feature graph; see {doc}`api`.
+
+## Legacy BP3 family
+
+The BP3 parameterisations are retained for compatibility and comparator
+analyses:
+
+| Name | Likelihood | Axes |
+| --- | --- | --- |
+| NB2D | negative binomial | `log mu`, `log r` |
+| NB2R | negative binomial | `log mu`, `log q = log(r/b)` |
+| BP3R | Beta–Poisson | `log mu_norm`, `log r = log(F/B)`, `logit p_on` |
+| BP3K | Beta–Poisson | `logit p_on`, `log k_on`, `log k_syn` |
+| BP3D | Beta–Poisson | `log F`, `log B`, `logit p_on` |
+
+`NB2D` is the current default. `BP3R` is accepted by the one-call velocity
+pipeline for compatibility. The BP3 variants return `kon`, `koff` and `ksyn`
+layers and are consumed by the legacy denoising/null helpers; see
+{doc}`api`.
 
 ## Identifiability
 
-The rates are **effective, neighbourhood-smoothed** parameters, not
-microscopic rate constants.  A single static count does not identify three
-rates separately in absolute terms.  In independent simulations, `k_syn`,
-burst size and the mean are robust; burst frequency and `p_on` are recoverable
-at rank level when the truth lies on an expression-coupled manifold and, for
-`p_on`, at full sequencing depth; `k_off` is not identifiable in absolute
-scale.  Downstream analyses therefore report the effective axes and do not
-claim absolute calibration.
+The NB2D parameters are **effective, neighbourhood-smoothed** quantities. A
+single cell–gene count is one draw, and the molecular `kon`, `koff` and `ksyn`
+are not identifiable from that draw alone. The representation is useful because
+it preserves local structure and supplies a residual velocity; it is not a
+per-cell molecular parameter estimator. See {doc}`tutorials/nasc_seq2` for the
+denoising and velocity readouts in practice.

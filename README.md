@@ -6,6 +6,18 @@ data with a Beta–Poisson generative model.
 Documentation: the `docs/` directory (Sphinx/MyST, configured for Read the
 Docs in `.readthedocs.yaml`).
 
+## Tutorials
+
+Three executed tutorials live in `docs/tutorials/` and are rendered by the
+Sphinx/MyST documentation build:
+
+- [NASC-seq2: denoising, velocity and state transitions](docs/tutorials/nasc_seq2.ipynb)
+- [Mouse gastrulation E7.5: velocity and lineage edges](docs/tutorials/gastrulation_e75.ipynb)
+- [Arabidopsis root: QC-niche and within-lineage directions](docs/tutorials/arabidopsis_root.ipynb)
+
+See [`docs/tutorials/index.md`](docs/tutorials/index.md) for data requirements
+and run summaries.
+
 ## Quick start
 
 ```python

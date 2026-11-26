@@ -1,95 +1,122 @@
 # Quick start
 
-## 1. Read and preprocess
+## 1. Read data
 
 ```python
 import burstkin
 
 adata = burstkin.read_cellranger_h5("filtered_feature_bc_matrix.h5")
 # or: burstkin.read_cellranger_3files("outs/", "filtered_feature_bc_matrix")
+```
 
-adata = burstkin.preprocess_data(
+For velocity, the AnnData object must contain raw
+`layers['spliced']` and `layers['unspliced']` counts. Separate
+cells x genes matrices can be passed directly to `run_velocity_pipeline`.
+
+## 2. Run the NB2D velocity pipeline
+
+```python
+adata = burstkin.run_velocity_pipeline(
     adata,
-    n_neighbors=100,          # exact kNN used by the features
+    model_name="NB2D",
+    max_epochs=600,
+    n_top_genes=2000,
     n_pca=50,
-    n_top_genes=3000,
-    velocity_n_neighbors=30,  # exact kNN for moments/velocity/UMAP
+    feature_n_neighbors=200,
+    velocity_n_neighbors=30,
+    moment_norm="per_layer",
+    min_shared_counts=20,
+    max_genes=4000,
+    n_threads=16,
+    verbose=False,
 )
 ```
 
-`preprocess_data` builds an **exact** 100-NN feature graph (brute force on
-`X_pca`, self excluded), an exact 30-NN graph for neighbour means, moments,
-velocity, UMAP/Leiden and PAGA, and stores PCA, UMAP and multi-resolution
-Leiden clusters in the AnnData object.  The fuzzy connectivities used by
-scanpy/scVelo are derived from the exact 30-NN edges, not from an approximate
-neighbour search.
+This runs:
 
-## 2. Train
+```text
+build_graph -> train -> predict -> burst_velocity
+            -> velocity_graph -> velocity_embedding
+```
+
+The main outputs are:
+
+- `layers['r']`, `layers['b']` — per-cell-gene NB2D parameters;
+- `layers['velocity']` — full-gene sparse residual velocity;
+- `var['velocity_genes']` — selected velocity genes;
+- `uns['velocity_graph']` — cosine velocity graph;
+- `obsm['velocity_umap']` — projected velocity field;
+- `uns['burstkin_pipeline']`, `uns['burstkin_velocity']` — run metadata.
+
+## 3. Inspect the representation
 
 ```python
-model = burstkin.train(
+r = adata.layers["r"]
+b = adata.layers["b"]
+mu = r * b          # model mean on the normalized scale
+```
+
+`mu` is the denoised expression value. The NB2D model variance is
+`mu + mu^2 / r`. These are effective local parameters, not molecular rates.
+
+For burst-like effective coordinates, derive:
+
+```python
+import numpy as np
+
+kon = np.sqrt(1.0 + r) - 1.0
+koff = np.ones_like(kon)
+pon = kon / (kon + koff)
+ksyn = (r * b) / pon
+```
+
+The effective frequency is `kon * koff / (kon + koff)` and the effective size
+is `ksyn / koff`.
+
+## 4. State transitions
+
+```python
+tr = burstkin.cluster_transitions(
     adata,
-    model_name="BP3K",     # final model; BP3D is a comparator
-    max_epochs=200,
-    min_epochs=50,
-    n_genes=200,
-    n_cells=200,
+    labels=adata.obs["cell_type"],   # any annotation or external label set
+    graph_key="velocity_graph",
+    edges=[("A", "B"), ("B", "C")],
 )
+print(tr.edges[["source", "target", "E_ab", "E_ba", "ratio", "status"]])
+print(tr.summary)
 ```
 
-The default training recipe uses a shared 31 → 32 → 32 → 32 → 3 network and a
-stratified mini-batch over genes and expression levels.
+`labels` are an evaluation input; they do not build the velocity graph.
+For an edge `a -> b`, `M[a,b]` is the row-normalized transition mass,
+`f_b` the fraction of cells in `b`, and `E[a,b] = M[a,b] / f_b`. By default an
+edge is directed when `max(E_ab, E_ba) / min(E_ab, E_ba) >= 1.3` and
+`max(E_ab, E_ba) >= 1.0`; pass `min_enrichment=0.0` to remove the floor.
 
-## 3. Predict
+## 5. Modular workflow
 
 ```python
-adata = burstkin.predict(adata, model)
+import numpy as np
+
+a = burstkin.build_graph(
+    adata, method="exact", n_top_genes=2000, n_pca=50,
+    feature_n_neighbors=200, velocity_n_neighbors=30)
+model = burstkin.train(a, model_name="NB2D", max_epochs=600)
+a = burstkin.predict(a, model, all_genes=np.arange(a.n_vars))
+a = burstkin.burst_velocity(
+    a, model_family="NB2D", graph_key="connectivities",
+    moment_norm="per_layer", min_shared_counts=20, max_genes=4000)
+G = burstkin.velocity_graph(a)
+a.obsm["velocity_umap"] = burstkin.velocity_embedding(a)
 ```
 
-The prediction is written into:
+The modular form is useful when the graph, embeddings or labels come from an
+external analysis; see {doc}`velocity` for `method="precomputed"`.
 
-- `adata.layers['kon']`, `adata.layers['koff']`, `adata.layers['ksyn']`
-
-`predict(..., use_fast=True)` is the default and uses a block-wise Numba path.
-
-## 4. Derived quantities
+## 6. Reproducibility
 
 ```python
-params = burstkin.derived_parameters(adata)
-F, B, pon = params["F"], params["B"], params["pon"]
-
-den = burstkin.denoised_expression(adata)
-mu_norm = den["mu_norm"]    # F * B, depth-independent
-mu_count = den["mu_count"]  # mu_norm * library_size / target_sum
-flux = den["flux"]          # synthesis flux used by burst velocity
+burstkin.set_global_seed(0)
 ```
 
-`target_sum` defaults to the median library size.  Both functions accept
-`gene_idx=` (integer positions or a boolean mask) and dense or sparse layers.
-
-## 5. Evaluation and nulls
-
-```python
-strict = burstkin.strict_null(adata, seed=111)
-shuffle = burstkin.count_shuffle(adata, seed=111)
-
-cal = burstkin.calibration(est_matrix, observed_matrix)
-err = burstkin.reconstruction_error(pred_matrix, held_out_matrix)
-ret = burstkin.knn_retention(adata, layer="kon", n_neighbors=30)
-curve = burstkin.gene_shuffle_curve(adata, layer="counts", fractions=(0.5, 1.0))
-```
-
-## 6. Velocity
-
-For spliced/unspliced data:
-
-```python
-adata = burstkin.compute_burst_velocity(adata)
-```
-
-For 4sU new/old RNA, set the layer names explicitly:
-
-```python
-adata = burstkin.compute_burst_velocity(
-    adata, spliced_key="old", unspliced_key="new")
-```
+The paper's velocity fits use `max_epochs=600`, 2,000 HVGs for PCA, 50 PCs,
+a 200-neighbour feature graph and an exact 30-neighbour velocity graph.

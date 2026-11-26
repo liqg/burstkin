@@ -1,6 +1,6 @@
 # API reference
 
-The public API is also visible in the source docstrings.  All functions are
+The public API is also visible in the source docstrings. All functions are
 available from the top-level `burstkin` namespace unless noted.
 
 ## Data and preprocessing
@@ -19,11 +19,16 @@ burstkin.reclust(...)
 ## Training and prediction
 
 ```python
-burstkin.train(adata, model_name="BP3K", feature_extractor="v3", ...)
+burstkin.train(adata, model_name="NB2D", feature_extractor="v3", ...)
 burstkin.predict(adata, model, use_fast=True, ...)
 burstkin.set_global_seed(seed)
 burstkin.get_device(...)
 ```
+
+`NB2D` is the current default representation. `BP3R` is supported for
+compatibility; `BP3K`, `BP3D` and `NB2R` are legacy/comparator models.
+`predict` writes `layers['r']` and `layers['b']` for NB2D, or
+`layers['kon']`, `layers['koff']` and `layers['ksyn']` for BP3 variants.
 
 ## Models and features
 
@@ -31,16 +36,22 @@ burstkin.get_device(...)
 burstkin.PointFeatureExtractor
 burstkin.PointFeatureExtractorV3
 burstkin.get_feature_extractor(name="v3")
+burstkin.NegativeBinomialPredictor2
+burstkin.DirectNegativeBinomialPredictor2
 burstkin.DirectBurstPredictor3
 burstkin.DirectBetaPoissonNLL3
 burstkin.sckModel
 ```
 
-Model names: `BP3K`, `BP3D`, `BP3R`, `NB2D`, `NB2R`.
+Model names: `NB2D`, `NB2R`, `BP3R`, `BP3K`, `BP3D`.
 
 ## Derived quantities and denoising
 
 ```python
+# NB2D: the model mean is r * b
+mu = adata.layers["r"] * adata.layers["b"]
+
+# Legacy effective-kinetic helpers require kon/koff/ksyn layers
 burstkin.derived_parameters(adata, gene_idx=None, include_mu_norm=True)
 # -> {"F", "B", "pon", "mu_norm"}
 
@@ -50,6 +61,11 @@ burstkin.denoised_expression(adata, target_sum=None,
 # -> {"mu_norm", "mu_count", "pon", "flux"}
 ```
 
+For an NB2D object, `layers['r']` and `layers['b']` are the native
+representation. `derived_parameters` and `denoised_expression` consume
+effective `kon`/`koff`/`ksyn` layers; see {doc}`tutorials/nasc_seq2` for the
+conversion used in the tutorial.
+
 ## Null models
 
 ```python
@@ -57,6 +73,10 @@ burstkin.strict_null(adata, gene_idx=None, seed=111,
                      library_size_key="library_size")
 burstkin.count_shuffle(adata, gene_idx=None, seed=111)
 ```
+
+`strict_null` requires `layers['kon']`, `layers['koff']` and
+`layers['ksyn']`; it is a BP3-family resampling null, not an NB2D null.
+`count_shuffle` permutes observed counts across cells.
 
 ## Evaluation metrics
 
@@ -75,7 +95,7 @@ burstkin.gene_shuffle_curve(adata, layer="counts", fractions=(0.1, ..., 1.0),
 burstkin.run_velocity_pipeline(data, unspliced=None, model_name="NB2D", ...)
 burstkin.build_graph(adata, method="exact", n_top_genes=2000, n_pca=50,
                      feature_n_neighbors=200, velocity_n_neighbors=30, ...)
-burstkin.burst_velocity(adata, model_family=None, graph_key="connectivities",
+burstkin.burst_velocity(adata, model_family="NB2D", graph_key="connectivities",
                         moment_norm="per_layer", min_shared_counts=20,
                         min_r2=0.01, min_gamma=0.01, max_genes=4000, ...)
 burstkin.velocity_graph(adata, graph_key="connectivities", two_hop=True, ...)
@@ -99,8 +119,8 @@ burstkin.orient_edges(edges, transition_matrix, ratio=1.3, min_enrichment=1.0)
 ```
 
 Deprecated: `burstkin.compute_burst_velocity` and `burstkin.burst_velo`.
-New code should use `build_graph -> train -> predict -> burst_velocity`; see
-{doc}`velocity`.
+New code should use `run_velocity_pipeline` or
+`build_graph -> train -> predict -> burst_velocity`; see {doc}`velocity`.
 
 ## Moments, simulation and spatial analysis
 

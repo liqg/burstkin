@@ -35,13 +35,15 @@ pytest
 Training uses PyTorch.  Set `CUDA_VISIBLE_DEVICES` to choose a GPU, or pass
 `device="cpu"` to {func}`burstkin.train` on a CPU-only machine.
 
-## Documentation
+## Documentation and tutorials
 
-The documentation itself is built with Sphinx and MyST:
+The documentation is built with Sphinx and MyST:
 
 ```bash
 pip install -r docs/requirements.txt
 sphinx-build -b html docs docs/_build/html
 ```
 
-The Read the Docs configuration is `.readthedocs.yaml` at the repository root.
+The three executed tutorials are in `docs/tutorials/`; the Sphinx build renders
+them with their stored outputs. The Read the Docs configuration is
+`.readthedocs.yaml` at the repository root.

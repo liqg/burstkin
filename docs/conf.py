@@ -15,8 +15,8 @@ sys.path.insert(0, os.path.abspath("../src"))
 project = "BurstKin"
 copyright = "2026, liqg3"
 author = "liqg3"
-release = "0.1.0"
-version = "0.1"
+release = "0.2.0"
+version = "0.2"
 
 extensions = [
     "myst_nb",
@@ -30,11 +30,10 @@ myst_heading_anchors = 3
 
 html_theme = "sphinx_rtd_theme"
 language = "en"
-master_doc = "index"
+root_doc = "index"
 exclude_patterns = ["_build", "**.ipynb_checkpoints", "notebooks/*.ipynb"]
 
 intersphinx_mapping = {
     "python": ("https://docs.python.org/3", None),
     "numpy": ("https://numpy.org/doc/stable/", None),
-    "anndata": ("https://anndata.readthedocs.io/en/latest/", None),
 }
