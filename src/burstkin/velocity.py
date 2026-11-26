@@ -1678,6 +1678,15 @@ def cluster_transitions(
                 log_ratio=float(np.log((Eab + eps) / (Eba + eps))))
             rows.append(base)
         edge_df = pd.DataFrame(rows)
+        if edge_df.empty:
+            # No edge matched the observed clusters (e.g. an external truth
+            # file for a dataset whose labels lack those cluster types).
+            # Keep the documented column schema so the summary below can
+            # still be built instead of raising KeyError: 'log_ratio'.
+            edge_df = pd.DataFrame(columns=[
+                "edge_id", "source", "target", "n_source", "n_target",
+                "mass_ab", "mass_ba", "M_ab", "M_ba", "E_ab", "E_ba",
+                "ratio", "status", "log_ratio"])
         s = edge_df["log_ratio"].to_numpy(dtype=float)
         s = s[np.isfinite(s)]
         if s.size:
