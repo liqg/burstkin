@@ -115,10 +115,8 @@ burstkin.top_target_accuracy(transition_matrix, lineage, ...)
 
 burstkin.interweave_matrix(connectivities, cluster_codes, n_clusters)
 burstkin.enrichment_matrix(transition_matrix, source_weights, cluster_names=None)
-burstkin.orient_edges(edges, transition_matrix, ratio=1.3, min_enrichment=1.0)
 ```
 
-Deprecated: `burstkin.compute_burst_velocity` and `burstkin.burst_velo`.
 New code should use `run_velocity_pipeline` or
 `build_graph -> train -> predict -> burst_velocity`; see {doc}`velocity`.
 

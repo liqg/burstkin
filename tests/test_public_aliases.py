@@ -19,8 +19,6 @@ def test_data_public_function_and_private_alias():
 
 
 def test_velocity_public_aliases():
-    assert velocity._run_moments is velocity.run_moments
-    assert velocity._smooth_velocity_field is velocity.smooth_velocity_field
     assert burstkin.run_moments is velocity.run_moments
     assert burstkin.smooth_velocity_field is velocity.smooth_velocity_field
 
@@ -35,7 +33,7 @@ def test_top_level_exports():
         "gene_shuffle_curve",
         "cross_boundary_correctness", "inner_cluster_coh",
         "velocity_consistency", "lineage_consistency", "top_target_accuracy",
-        "interweave_matrix", "enrichment_matrix", "orient_edges",
+        "interweave_matrix", "enrichment_matrix",
     ]
     for name in names:
         assert hasattr(burstkin, name), name

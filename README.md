@@ -117,50 +117,6 @@ With `x_pca`, HVG selection/PCA are skipped; with `x_umap`, UMAP is not
 recomputed; `neighbors` is stored as supplied. Missing distance metadata is
 computed from the supplied `x_pca`.
 
-### Deprecated: one-call HVG-only burst velocity (`burst_velo`)
-
-.. deprecated:: 0.2.0
-   `burst_velo` is deprecated and will be removed.  Use the modular chain
-   `build_graph -> train -> predict -> burst_velocity` above.  The old
-   one-call implementation remains only for reproducing legacy HVG-only
-   results.
-
-`burst_velo` selects HVGs, builds a lean HVG-only object, trains and predicts
-only on those genes, and computes burst velocity:
-
-```python
-# AnnData with raw layers "spliced" / "unspliced"
-adata_velo = burstkin.burst_velo(adata)
-
-# Separate cells x genes count matrices (sparse or dense)
-adata_velo, model = burstkin.burst_velo(
-    spliced, unspliced, var_names=genes, obs_names=cells, return_model=True)
-```
-
-Defaults: `n_hvg=3000`, `n_pcs=50`, `min_shared_counts=20`,
-`hvg_min_shared_counts=None`, `exclude_mt_ribo=True`, `model="NB2D"`,
-`max_genes=700`, `libsize_correction=True`, `n_neighbors=100`,
-`velocity_n_neighbors=30`.
-Neighbour graphs are built with an **exact brute-force kNN** on the PCA space:
-an exact 100-NN graph feeds the 31-dimensional features, and the first 30
-entries of the same list feed `neighbor_means`, moments, velocity, UMAP/Leiden
-and PAGA.  Fuzzy connectivities for scanpy/scVelo are derived from the exact
-30-NN edges, so no approximate neighbour search enters the model or velocity
-graph. After gene selection, each selected gene's velocity is regressed on
-standardized log library size and replaced by its residual, so downstream
-directions are not dominated by sequencing depth
-(`var['velocity_lib_r2']` records the depth share; pass
-`libsize_correction=False` to disable). MT/ribo genes are removed before HVG selection;
-by default `min_shared_counts` is applied later, in the
-`compute_burst_velocity` gene gate, not during HVG selection. Pass
-`hvg_min_shared_counts=<n>` to prefilter genes on shared spliced+unspliced
-counts before the `n_hvg` selection (the shared-HVG convention used in the
-reference analyses). Library size is computed from the selected
-HVG counts (the same depth reference used by training, the total-median
-moments and the velocity null), and the returned object maps back to the
-full gene space via `uns['burst_velo_hvg_mask']` and
-`uns['burst_velo_full_var_names']`.
-
 ## Model
 
 BP3: `X ~ Poisson(z * ksyn * lib / target_sum)`, `z ~ Beta(kon, koff)`.
@@ -178,8 +134,7 @@ are derived quantities; see `docs/method.md`.
 - `derived_parameters`, `denoised_expression`
 - `strict_null`, `count_shuffle`
 - `calibration`, `reconstruction_error`, `knn_retention`, `gene_shuffle_curve`
-- `interweave_matrix`, `enrichment_matrix`, `orient_edges`
-- deprecated: `burst_velo`, `compute_burst_velocity`
+- `interweave_matrix`, `enrichment_matrix`
 
 See `docs/api.md` and the docstrings for signatures.
 

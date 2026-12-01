@@ -92,6 +92,13 @@ a = burstkin.burst_velocity(
 It does not build a graph, train, predict or cluster.  Any cell-cell graph can
 be supplied through `graph_key` or `connectivities=`.
 
+The `min_r2` gate is a cross-scale determinability check, not a conventional
+fit R².  `ne` is on the absolute-count scale, whereas `Mu` is median-normalised;
+`ne/Mu` is therefore proportional to the per-cell depth/unspliced-fraction
+ratio `1/f_i`.  Genes with low or negative R² are excluded because their
+residual is dominated by depth rather than cell state.  Retained genes use the
+raw P0 residual.
+
 `max_genes` is a safety cap (default 4000) applied to gate-passing genes by
 cross-cell velocity std; `None` disables it.  `uns['burstkin_velocity']`
 records `n_gate_pass` and `cap_bound` so a binding cap is never silent.
@@ -217,7 +224,7 @@ For datasets far beyond the current benchmark size, the next step would be
 chunking the moments/gate over cell blocks; the current implementation is
 sized for the five standard datasets and the plant data.
 
-## Deprecated APIs
+## Removed legacy APIs
 
-`burst_velo` and `compute_burst_velocity` are deprecated and will be removed.
-Use the modular chain above for new analyses.
+The legacy `burst_velo` and `compute_burst_velocity` entry points have been
+removed. Use `run_velocity_pipeline` or the modular chain above.

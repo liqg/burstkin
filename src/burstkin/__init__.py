@@ -20,7 +20,6 @@ Main modules:
     velocity burst velocity inference, velocity graph/embedding, cluster
              transitions and direction metrics
     pipeline one-call graph -> train -> predict -> burst_velocity wrapper
-    burst_velo deprecated one-call HVG-only pipeline (kept for migration)
     denoise  derived burst quantities (F, B, pon) and denoised expression
     nulls    strict-null BP3 resampling and per-gene count shuffling
     metrics  calibration, reconstruction error, kNN retention and shuffle curves
@@ -53,7 +52,7 @@ from .predict import predict, DEFAULT_USE_FAST
 from .simulate import simulate_nb2, simulate_bp3
 from .spatial import calculate_moran_i
 from .velocity import (burst_velocity, cluster_transitions,
-                       ClusterTransitions, compute_burst_velocity,
+                       ClusterTransitions,
                        cross_boundary_correctness, inner_cluster_coh,
                        lineage_consistency, run_moments,
                        smooth_velocity_field, top_target_accuracy,
@@ -63,5 +62,4 @@ from .denoise import derived_parameters, denoised_expression
 from .nulls import strict_null, count_shuffle
 from .metrics import (calibration, reconstruction_error, knn_retention,
                       gene_shuffle_curve)
-from .lineage import interweave_matrix, enrichment_matrix, orient_edges
-from .burst_velo import burst_velo
+from .lineage import interweave_matrix, enrichment_matrix

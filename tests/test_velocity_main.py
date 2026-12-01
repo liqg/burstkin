@@ -222,14 +222,3 @@ def test_run_velocity_pipeline_bp3r():
         min_r2=-1.0, min_gamma=-1.0, verbose=False)
     assert out.uns["burstkin_pipeline"]["model"] == "BP3R"
     assert "velocity" in out.layers
-
-
-def test_deprecated_legacy_apis_warn():
-    a = _graph(_toy())
-    with pytest.warns(DeprecationWarning):
-        with pytest.raises(Exception):
-            burstkin.compute_burst_velocity(a)
-    with pytest.warns(DeprecationWarning):
-        with pytest.raises(Exception):
-            # Both data and unspliced supplied -> early ValueError, no training.
-            burstkin.burst_velo(a, unspliced=a.layers["spliced"])

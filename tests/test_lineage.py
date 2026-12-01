@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Tests for interweaving, enrichment and edge orientation."""
+"""Tests for interweaving and enrichment."""
 
 import numpy as np
 import pandas as pd
@@ -74,50 +74,3 @@ def test_enrichment_matrix():
     with pytest.raises(ValueError, match="negative"):
         burstkin.enrichment_matrix([[-1.0, 0.0], [0.0, 1.0]], [1.0, 1.0],
                                    cluster_names=["A", "B"])
-
-
-def test_orient_edges_forward_reverse_and_ambiguous():
-    forward = pd.DataFrame([[0.0, 3.0], [1.0, 0.0]],
-                           index=["A", "B"], columns=["A", "B"])
-    out = burstkin.orient_edges([("A", "B")], forward)
-    assert out[0]["src"] == "A"
-    assert out[0]["dst"] == "B"
-    assert out[0]["directed"] is True
-    assert out[0]["w"] == pytest.approx(3.0)
-    assert out[0]["e_forward"] == pytest.approx(3.0)
-    assert out[0]["e_reverse"] == pytest.approx(1.0)
-
-    reverse = pd.DataFrame([[0.0, 1.0], [3.0, 0.0]],
-                           index=["A", "B"], columns=["A", "B"])
-    out = burstkin.orient_edges([(0, 1)], reverse)
-    assert out[0]["src"] == "B"
-    assert out[0]["dst"] == "A"
-    assert out[0]["directed"] is True
-
-    ambiguous = pd.DataFrame([[0.0, 1.0], [1.0, 0.0]],
-                             index=["A", "B"], columns=["A", "B"])
-    out = burstkin.orient_edges([("A", "B")], ambiguous)
-    assert out[0]["directed"] is False
-    assert out[0]["src"] == "A"
-    assert out[0]["dst"] == "B"
-
-    # min_enrichment rejects a direction even when the ratio is large.
-    out = burstkin.orient_edges([("A", "B")], forward, min_enrichment=4.0)
-    assert out[0]["directed"] is False
-
-    # Dict edges keep their input weight.
-    out = burstkin.orient_edges({("A", "B"): 7.5}, forward)
-    assert out[0]["w"] == pytest.approx(7.5)
-
-
-def test_orient_edges_validation():
-    E = pd.DataFrame([[0.0, 3.0], [1.0, 0.0]],
-                     index=["A", "B"], columns=["A", "B"])
-    with pytest.raises(ValueError, match="ratio"):
-        burstkin.orient_edges([("A", "B")], E, ratio=0.9)
-    with pytest.raises(ValueError, match="min_enrichment"):
-        burstkin.orient_edges([("A", "B")], E, min_enrichment=-1.0)
-    with pytest.raises(KeyError):
-        burstkin.orient_edges([("A", "Z")], E)
-    with pytest.raises(ValueError, match="cluster_names"):
-        burstkin.orient_edges([(0, 1)], E.to_numpy())

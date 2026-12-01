@@ -7,8 +7,6 @@ This module contains the scale-free pieces of the paper's lineage-graph code:
   (``I = min(pmat, pmat.T)`` from the kNN connectivities).
 * :func:`enrichment_matrix` -- transition enrichment with a cluster-size
   correction (``E[i, j] = M[i, j] / weight[j]``).
-* :func:`orient_edges` -- orient candidate edges by comparing the enrichment
-  in the two directions.
 
 The full PAGA + velocity + interweaving reconstruction pipeline (PAGA
 permutation test, edge union rules, node layout and plotting) remains in the
@@ -19,7 +17,7 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
-__all__ = ["interweave_matrix", "enrichment_matrix", "orient_edges"]
+__all__ = ["interweave_matrix", "enrichment_matrix"]
 
 
 def interweave_matrix(connectivities, cluster_codes, n_clusters):
@@ -174,97 +172,3 @@ def enrichment_matrix(transition_matrix, source_weights, cluster_names=None):
     E[:, nz] /= w[nz][None, :]
     E[:, ~nz] = 0.0
     return pd.DataFrame(E, index=names, columns=names)
-
-
-def _edge_weight(edge):
-    """Split an edge tuple into (a, b, weight or None)."""
-    if isinstance(edge, (tuple, list)):
-        if len(edge) == 2:
-            return edge[0], edge[1], None
-        if len(edge) >= 3:
-            return edge[0], edge[1], edge[2]
-    raise ValueError(
-        "each edge must be a (source, target) or (source, target, weight) tuple")
-
-
-def orient_edges(edges, transition_matrix, ratio=1.3, min_enrichment=1.0,
-                 cluster_names=None):
-    """Orient candidate edges by comparing forward and reverse enrichment.
-
-    An edge is oriented ``a -> b`` when ``E[a, b] >= ratio * E[b, a]`` and
-    ``E[a, b] >= min_enrichment``; the reverse case is analogous.  Otherwise
-    the edge is returned as undirected (``directed=False``), keeping the input
-    order for ``src``/``dst``.
-
-    Parameters
-    ----------
-    edges : dict or sequence
-        Candidate edges.  A dict maps ``(source, target)`` to a weight (the
-        paper's PAGA/enrichment weight); a sequence can contain
-        ``(source, target)`` or ``(source, target, weight)`` tuples.  Sources
-        and targets may be cluster labels or positional indices.
-    transition_matrix : DataFrame or 2D array
-        Source x target **enrichment** matrix (typically the output of
-        :func:`enrichment_matrix`), or an already size-normalized direction
-        matrix.  For a raw transition matrix, call
-        :func:`enrichment_matrix` first.
-    ratio : float, default=1.3
-        Minimum forward/reverse enrichment ratio for a directed edge.
-    min_enrichment : float, default=1.0
-        Minimum enrichment of the chosen direction (the paper's ``DIR_MIN_E``;
-        1.0 means at least chance level under a uniform-target null).
-    cluster_names : sequence, optional
-        Labels for array input.
-
-    Returns
-    -------
-    list of dict
-        One entry per candidate edge with keys ``src``, ``dst``, ``w``
-        (the input weight when supplied, otherwise ``max(E[a, b], E[b, a])``),
-        ``directed`` (bool), and the two directional enrichments
-        ``e_forward`` / ``e_reverse``.
-    """
-    ratio = float(ratio)
-    min_enrichment = float(min_enrichment)
-    if not np.isfinite(ratio) or ratio < 1.0:
-        raise ValueError("ratio must be finite and >= 1")
-    if not np.isfinite(min_enrichment) or min_enrichment < 0:
-        raise ValueError("min_enrichment must be finite and non-negative")
-
-    df = _square_frame(transition_matrix, cluster_names)
-    labels = list(df.index)
-    label_set = set(labels)
-
-    def _resolve(x):
-        if x in label_set:
-            return x
-        if isinstance(x, (int, np.integer)) and 0 <= int(x) < len(labels):
-            return labels[int(x)]
-        raise KeyError(f"edge endpoint {x!r} is not a cluster label")
-
-    if isinstance(edges, dict):
-        edge_items = [(a, b, w) for (a, b), w in edges.items()]
-    else:
-        edge_items = [_edge_weight(e) for e in edges]
-
-    out = []
-    for a, b, w_in in edge_items:
-        a, b = _resolve(a), _resolve(b)
-        e_ab = float(df.loc[a, b])
-        e_ba = float(df.loc[b, a])
-        if e_ab >= e_ba * ratio and e_ab >= min_enrichment:
-            src, dst, directed = a, b, True
-        elif e_ba >= e_ab * ratio and e_ba >= min_enrichment:
-            src, dst, directed = b, a, True
-        else:
-            src, dst, directed = a, b, False
-        weight = float(w_in) if w_in is not None else max(e_ab, e_ba)
-        out.append({
-            "src": src,
-            "dst": dst,
-            "w": weight,
-            "directed": directed,
-            "e_forward": e_ab,
-            "e_reverse": e_ba,
-        })
-    return out

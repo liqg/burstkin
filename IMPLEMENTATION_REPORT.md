@@ -36,8 +36,9 @@ burstkin.run_moments(adata, n_pcs=30, n_neighbors=30)
 burstkin.smooth_velocity_field(v, adata, w=0.5)
 ```
 
-Private aliases preserved: `data._extract_knn_arrays`, `velocity._run_moments`,
-`velocity._smooth_velocity_field`.
+The legacy `velocity._run_moments` and `velocity._smooth_velocity_field`
+aliases were removed with the deprecated API; use the public functions above.
+`data._extract_knn_arrays` remains as a private alias.
 
 ```python
 burstkin.derived_parameters(adata, gene_idx=None, include_mu_norm=True)
@@ -88,8 +89,6 @@ burstkin.top_target_accuracy(transition_matrix, lineage, weights=None,
 burstkin.interweave_matrix(connectivities, cluster_codes, n_clusters)
 burstkin.enrichment_matrix(transition_matrix, source_weights,
                            cluster_names=None)
-burstkin.orient_edges(edges, transition_matrix, ratio=1.3,
-                      min_enrichment=1.0, cluster_names=None)
 ```
 
 `strict_null` performs one full per-gene permutation of
@@ -152,9 +151,9 @@ neighbour graph and velocity embedding; lineage and graph-scoring functions.
 `reconstruct_lineage` (full PAGA permutation test + velocity/interweaving edge
 union + node layout) was not implemented. It depends on analysis-specific
 dataset paths, stage pies and plotting, and the PAGA permutation test is a
-separate large piece. The reusable, non-plotting scoring and orientation
-pieces are implemented in `burstkin.lineage` (`interweave_matrix`,
-`enrichment_matrix`, `orient_edges`). Full graph reconstruction remains in the
+separate large piece. The reusable, non-plotting scoring pieces are
+implemented in `burstkin.lineage` (`interweave_matrix`,
+`enrichment_matrix`). Full graph reconstruction remains in the
 analysis examples (`paper/scripts/graph_common.py`,
 `paper/scripts/gastr_sub300_graph.py`, `scripts/lineage_graph.py`); no
 placeholder reconstruction is provided.
