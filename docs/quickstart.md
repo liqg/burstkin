@@ -90,7 +90,8 @@ print(tr.summary)
 For an edge `a -> b`, `M[a,b]` is the row-normalized transition mass,
 `f_b` the fraction of cells in `b`, and `E[a,b] = M[a,b] / f_b`. By default an
 edge is directed when `max(E_ab, E_ba) / min(E_ab, E_ba) >= 1.3` and
-`max(E_ab, E_ba) >= 1.0`; pass `min_enrichment=0.0` to remove the floor.
+`|E_ab - E_ba| > 0.05`; `min_enrichment` (default `0.0`) optionally adds a
+floor on `max(E_ab, E_ba)` and `delta` sets the absolute-difference threshold.
 
 ## 5. Modular workflow
 

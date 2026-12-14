@@ -43,7 +43,7 @@ burstkin.DirectBetaPoissonNLL3
 burstkin.sckModel
 ```
 
-Model names: `NB2D`, `NB2R`, `BP3R`, `BP3K`, `BP3D`.
+Model names: public `NB2D`, `BP3R`; legacy/comparator `BP3K`, `BP3D`, `NB2R`.
 
 ## Derived quantities and denoising
 

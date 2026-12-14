@@ -1,7 +1,12 @@
-# BurstKin — per-cell transcriptional burst kinetics
+# BurstKin — a local burst-model representation for scRNA-seq
 
-Infer transcriptional burst parameters (`kon`, `koff`, `ksyn`) from scRNA-seq
-data with a Beta–Poisson generative model.
+BurstKin learns a per-cell, per-gene local burst-model representation from
+scRNA-seq data. The primary model, **NB2D**, is a negative-binomial steady
+state with two fitted effective parameters: burst frequency `r` and burst
+size `b`. Their product is the normalized mean, and the same representation
+is used for expression, RNA velocity and state transitions. BP3R (a
+Beta–Poisson parameterisation) is retained as a comparator. These are
+effective local coordinates, not molecular rate estimates.
 
 Documentation: the `docs/` directory (Sphinx/MyST, configured for Read the
 Docs in `.readthedocs.yaml`).
@@ -25,17 +30,20 @@ import burstkin
 
 adata = burstkin.read_cellranger_h5("filtered_feature_bc_matrix.h5")
 adata = burstkin.preprocess_data(adata)
-model = burstkin.train(adata, model_name="BP3K")
-adata = burstkin.predict(adata, model)   # fast block-wise path by default
+model = burstkin.train(adata, model_name="NB2D")   # default model
+adata = burstkin.predict(adata, model)             # fast block-wise path by default
 
-# layers: kon, koff, ksyn
-params = burstkin.derived_parameters(adata)   # F, B, pon, mu_norm
-den = burstkin.denoised_expression(adata)     # mu_norm, mu_count, flux
+# NB2D layers: r (effective burst frequency) and b (effective burst size)
+r = adata.layers["r"]
+b = adata.layers["b"]
+mu = r * b                    # normalized-scale mean; variance = mu + mu**2 / r
 ```
 
-`predict` uses the fast block-wise kernel for all five supported model names:
-BP3K, BP3D, BP3R, NB2D and NB2R. `use_fast=False` selects the gene-parallel
-reference path explicitly.
+`predict` uses the fast block-wise kernel for the public models (`NB2D`,
+`BP3R`); `use_fast=False` selects the gene-parallel reference path explicitly.
+The legacy BP3 helpers (`derived_parameters`, `denoised_expression`) operate on
+`kon`/`koff`/`ksyn` layers and are not used by the NB2D workflow; see
+`docs/api.md`.
 
 ## Velocity API (0.2.0)
 
@@ -85,9 +93,11 @@ tr = burstkin.cluster_transitions(
 ```
 
 `burst_velocity` supports `NB2D` (`r`/`b`) and `BP3R` (`kon`/`koff`/`ksyn`),
-works on any cell-cell graph, uses all shared≥20 genes as candidates and has
-no gene cap by default. Cluster labels are an evaluation input and may come
-from annotations or any external source; `burst_velocity` never runs Leiden.
+works on any cell-cell graph, starts from shared≥20 genes and applies the
+cross-scale `min_r2`/`min_gamma` gates, and caps the retained set at
+`max_genes=4000` by default (pass `max_genes=None` to disable the cap).
+Cluster labels are an evaluation input and may come from annotations or any
+external source; `burst_velocity` never runs Leiden.
 
 ### Aligning to an external PCA / graph / UMAP
 
@@ -119,11 +129,16 @@ computed from the supplied `x_pca`.
 
 ## Model
 
-BP3: `X ~ Poisson(z * ksyn * lib / target_sum)`, `z ~ Beta(kon, koff)`.
-BP3K is the final kinetic-axis parameterisation (`logit p_on`, `log k_on`,
-`log k_syn`) and the default for new training runs; BP3D is a direct-axis
-comparator (`log F`, `log B`, `logit p_on`).  Burst frequency and burst size
-are derived quantities; see `docs/method.md`.
+NB2D is the primary representation: the negative-binomial steady state of a
+bursty birth–death process. For a cell–gene pair with effective burst
+frequency `r` and burst size `b`, the normalized-scale mean is `mu = r * b`
+and the count-scale variance is `mu + mu**2 / r`. The fitted parameters are
+effective, neighbourhood-smoothed coordinates, not molecular rates.
+
+BP3R is the Beta–Poisson comparator (`X ~ Poisson(z * ksyn * lib / target_sum)`,
+`z ~ Beta(kon, koff)`, with `kon`/`koff`/`ksyn` effective layers). The other
+registry variants (`BP3K`, `BP3D`, `NB2R`) are legacy/comparator models and are
+not accepted by the public model factory. See `docs/method.md`.
 
 ## Downstream API
 
@@ -131,7 +146,7 @@ are derived quantities; see `docs/method.md`.
 - `velocity_graph`, `velocity_embedding`, `cluster_transitions`
 - `velocity_coherence`, `cross_boundary_correctness`, `inner_cluster_coh`
 - `velocity_consistency`, `lineage_consistency`, `top_target_accuracy`
-- `derived_parameters`, `denoised_expression`
+- `derived_parameters`, `denoised_expression` (legacy BP3 kinetic layers)
 - `strict_null`, `count_shuffle`
 - `calibration`, `reconstruction_error`, `knn_retention`, `gene_shuffle_curve`
 - `interweave_matrix`, `enrichment_matrix`

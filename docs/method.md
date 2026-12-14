@@ -96,18 +96,21 @@ E[a,b] = \frac{M[a,b]}{f_b}.
 $$
 
 The default package rule marks an edge directed when
-`max(E_ab, E_ba) / min(E_ab, E_ba) >= 1.3` and `max(E_ab, E_ba) >= 1.0`.
-Pass `min_enrichment=0.0` to use only the ratio rule. A directed edge is
-`correct` when it agrees with the requested orientation and `reverse`
-otherwise.
+`max(E_ab, E_ba) / min(E_ab, E_ba) >= 1.3` and `|E_ab - E_ba| > 0.05`,
+matching the manuscript. `min_enrichment` (default `0.0`) optionally adds a
+`max(E_ab, E_ba) >= min_enrichment` floor; pass `delta=0.0` to use only the
+ratio rule. A directed edge is `correct` when it agrees with the requested
+orientation and `reverse` otherwise.
 
 ## Training
 
-The shared trunk is `31 -> 32 (Softplus) -> 32 (Softplus) -> 32 (linear) -> 3`.
-Training uses up to 600 steps, Adam with learning rate `3e-3`, 200 genes and
-200 cells per step, stratified gene sampling by expressing-cell fraction, and
-early stopping. The fit is amortized across cells and genes: the same network
-is applied to every cell–gene pair.
+The shared trunk is `31 -> 32 (Softplus) -> 32 (Softplus) -> 32 (linear)`,
+followed by a two-output head (`log r`, `log b`) for NB2D or a three-output
+head for the BP3 family. Training runs a fixed budget of 600 steps with Adam
+(learning rate `3e-3`), 200 genes and 200 cells per step, and stratified gene
+sampling by expressing-cell fraction; there is no early stopping. The fit is
+amortized across cells and genes: the same network is applied to every
+cell–gene pair.
 
 Velocity fits use 2,000 HVGs for PCA, 50 PCs, a 200-neighbour feature graph and
 a 30-neighbour velocity graph. Denoising fits can use all filtered genes and a
